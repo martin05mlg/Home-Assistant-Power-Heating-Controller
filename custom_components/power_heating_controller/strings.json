@@ -125,8 +125,8 @@
         }
       },
       "room_menu": {
-        "title": "{room}",
-        "description": "Linked support radiators ({radiator_count})\n\n{radiator_names}",
+        "title": "Configure room",
+        "description": "**{room}**\n\nLinked support radiators ({radiator_count})\n\n{radiator_names}",
         "menu_options": {
           "edit_room": "Edit room settings and primary radiator",
           "add_radiator": "Add radiator",
@@ -274,7 +274,7 @@
           "power_limit_exceeded": "Power limit exceeded",
           "cooldown": "Pause after shedding load",
           "awaiting_shutdown": "Waiting for shutdown and available power",
-          "radiator_unavailable": "Primary radiator unavailable",
+          "radiator_unavailable": "No radiator available",
           "pending_allocation": "Waiting for power allocation"
         }
       }

@@ -312,18 +312,28 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return WAIT_TEMPERATURE_SENSOR
         if not state.demand:
             return WAIT_NONE
+        if self.room_has_permission(room_id):
+            return WAIT_NONE
         if self._transfer is not None and self._transfer.requested == cfg.heater_entity:
             return WAIT_SHUTDOWN
-        primary = self.radiator_states.get(cfg.heater_entity)
-        if primary is not None and primary.permission:
-            return WAIT_NONE
 
         if power_block is not None:
             return power_block
-        radiator = self.radiators.get(cfg.heater_entity)
-        if radiator is not None and self._heater_is_on(radiator) is None:
+        available_radiators = [
+            radiator
+            for entity_id in self.room_radiators.get(room_id, ())
+            if (radiator := self.radiators.get(entity_id)) is not None
+            and self._heater_is_on(radiator) is not None
+        ]
+        if not available_radiators:
             return WAIT_RADIATOR
-        if available is not None and available < cfg.power_w:
+        primary = self.radiators.get(cfg.heater_entity)
+        needed_power = (
+            primary.power_w
+            if primary is not None and self._heater_is_on(primary) is not None
+            else min(radiator.power_w for radiator in available_radiators)
+        )
+        if available is not None and available < needed_power:
             return WAIT_POWER
         return WAIT_ALLOCATION
 
@@ -511,7 +521,16 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
 
         if entity_id in self.radiators:
-            if self._transfer is not None and entity_id == self._transfer.previous:
+            old_state = event.data.get("old_state")
+            old_unavailable = old_state is None or old_state.state in (
+                STATE_UNKNOWN,
+                STATE_UNAVAILABLE,
+            )
+            new_unavailable = self._heater_is_on(self.radiators[entity_id]) is None
+            if (
+                (self._transfer is not None and entity_id == self._transfer.previous)
+                or old_unavailable != new_unavailable
+            ):
                 self._async_schedule_refresh()
             self._async_publish()
             return
@@ -693,7 +712,9 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _waiting_radiators(self) -> list[Radiator]:
         return [
             radiator for entity_id, radiator in self.radiators.items()
-            if not self.radiator_states[entity_id].permission and self._demanders(radiator, fresh=True)
+            if not self.radiator_states[entity_id].permission
+            and self._demanders(radiator, fresh=True)
+            and self._heater_is_on(radiator) is not None
         ]
 
     def _update_transfer(self, waiting: set[str]) -> None:
@@ -735,9 +756,10 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             transfer = self._transfer
             if not radiator.primary and (unmet_primary or transfer is not None):
                 break
+            if self._heater_is_on(radiator) is None:
+                continue
             if (
-                self._heater_is_on(radiator) is not None
-                and available >= radiator.power_w
+                available >= radiator.power_w
                 and (transfer is None or entity_id not in (transfer.requested, transfer.previous))
             ):
                 await self._async_set_permission(entity_id, True, "power available")
@@ -746,7 +768,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not radiator.primary:
                 continue
             unmet_primary = True
-            if transfer is None and self._heater_is_on(radiator) is not None:
+            if transfer is None:
                 victim = self._preemption_victim(radiator, radiator.power_w - available, now)
                 if victim is not None:
                     power_sample = self.hass.states.get(self.power_sensor)
@@ -862,11 +884,13 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # 2. Optionally push the hardware thermostat to its maximum temperature
         if cfg.force_max_temp:
             heater = self.hass.states.get(cfg.heater_entity)
-            max_temp = float(
-                heater.attributes.get(ATTR_MAX_TEMP, FALLBACK_HEATER_MAX_TEMP)
-                if heater is not None
-                else FALLBACK_HEATER_MAX_TEMP
-            )
+            raw_max = heater.attributes.get(ATTR_MAX_TEMP) if heater is not None else None
+            try:
+                max_temp = float(raw_max) if raw_max is not None else FALLBACK_HEATER_MAX_TEMP
+            except (TypeError, ValueError):
+                max_temp = FALLBACK_HEATER_MAX_TEMP
+            if not isfinite(max_temp):
+                max_temp = FALLBACK_HEATER_MAX_TEMP
             try:
                 await self.hass.services.async_call(
                     "climate",
