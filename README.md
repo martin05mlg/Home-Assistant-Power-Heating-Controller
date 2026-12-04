@@ -169,6 +169,12 @@ The power-burst test sends 120 readings to a controller with four idle rooms and
 
 ## Changelog
 
+### 2.2.2
+
+- Allow support and shared radiators to heat when a primary radiator is unavailable, report accurate waiting reasons, and trigger an immediate refresh on radiator availability changes.
+- Fix a Home Assistant options flow translation error in the room menu by moving the room name placeholder from the menu title to the description.
+- Safely handle missing or invalid `max_temp` attributes on climate heaters when `force_max_temp` is enabled.
+
 ### 2.2.1
 
 - Translate the room and radiator menus through Home Assistant and show the radiator details label in the selected language.
