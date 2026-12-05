@@ -562,14 +562,14 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "not_waiting")
 
     async def test_support_radiator_uses_remaining_power_when_primary_does_not_fit(self):
-        self._power(2000)
+        self._power(3000)
         entry = await self._setup_room()
         await self._add_bedroom(power_w=1500, priority=3)
+        await self._add_hall(entry, ["office", "bedroom"], power_w=1000)
         coordinator = entry.runtime_data
         coordinator.radiator_states[HEATER].granted_at -= 121
-        self._power(3800)
-        await self._add_hall(entry, ["office", "bedroom"], power_w=1000)
 
+        self._power(3800)
         self.hass.states.async_set(BEDROOM_TEMP, "16", {"unit_of_measurement": "°C"})
         await coordinator.async_refresh()
         self.assertEqual(self.hass.states.get(HEATER).state, "on")
@@ -613,16 +613,11 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertFalse(coordinator.radiator_states[HALL].min_on_time)
 
     async def test_active_transfer_still_blocks_support_from_stealing_power(self):
-        self._power(2000)
+        self._power(2800)
         entry = await self._setup_room()
         await self._add_bedroom(power_w=1500, priority=1)
         await self._add_hall(entry, ["office"], power_w=600)
-        coordinator = entry.runtime_data
-        for state in coordinator.radiator_states.values():
-            if state.granted_at is not None:
-                state.granted_at -= 121
 
-        self._power(4000)
         extra_support = "switch.office_support"
         self.hass.states.async_set(extra_support, "off")
         flow_id = await self._open_radiator_form(entry)
@@ -632,6 +627,13 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         })
         self.assertEqual(result["type"], "create_entry", result)
         await self.hass.async_block_till_done()
+
+        coordinator = entry.runtime_data
+        for state in coordinator.radiator_states.values():
+            if state.granted_at is not None:
+                state.granted_at -= 121
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+        self.assertEqual(self.hass.states.get(HALL).state, "on")
         self.assertEqual(self.hass.states.get(extra_support).state, "off")
 
         self.shutdown = "no_confirmation"
