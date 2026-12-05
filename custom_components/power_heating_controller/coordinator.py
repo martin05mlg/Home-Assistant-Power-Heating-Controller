@@ -327,12 +327,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ]
         if not available_radiators:
             return WAIT_RADIATOR
-        primary = self.radiators.get(cfg.heater_entity)
-        needed_power = (
-            primary.power_w
-            if primary is not None and self._heater_is_on(primary) is not None
-            else min(radiator.power_w for radiator in available_radiators)
-        )
+        needed_power = min(radiator.power_w for radiator in available_radiators)
         if available is not None and available < needed_power:
             return WAIT_POWER
         return WAIT_ALLOCATION
@@ -550,9 +545,8 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not waiting or self._in_power_ok_grace(time.monotonic()):
             return False
         available = self.get_available_power()
-        principals = [radiator for radiator in waiting if radiator.primary]
         return available is not None and available >= min(
-            radiator.power_w for radiator in (principals or waiting)
+            radiator.power_w for radiator in waiting
         )
 
     # ── Overpower handling ────────────────────────────────────────────────
@@ -613,6 +607,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 state.granted_at = None
             finally:
                 state.permission = False
+                state.min_on_time = False
                 state.last_command_at = time.monotonic()
             if excess <= 0:
                 break
@@ -754,7 +749,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for radiator in waiting:
             entity_id = radiator.heater_entity
             transfer = self._transfer
-            if not radiator.primary and (unmet_primary or transfer is not None):
+            if not radiator.primary and transfer is not None:
                 break
             if self._heater_is_on(radiator) is None:
                 continue
@@ -762,7 +757,12 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 available >= radiator.power_w
                 and (transfer is None or entity_id not in (transfer.requested, transfer.previous))
             ):
-                await self._async_set_permission(entity_id, True, "power available")
+                await self._async_set_permission(
+                    entity_id,
+                    True,
+                    "power available",
+                    min_on_time=not radiator.primary and unmet_primary,
+                )
                 available -= radiator.power_w
                 continue
             if not radiator.primary:
@@ -787,10 +787,14 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             state = self.radiator_states[entity_id]
             if not state.permission or self._heater_is_on(radiator) is not True:
                 continue
+            if (
+                (radiator.primary or state.min_on_time)
+                and state.granted_at is not None
+                and now - state.granted_at < MIN_ON_TIME_SECONDS
+            ):
+                continue
             if radiator.primary:
                 if set(requested.room_ids).intersection(radiator.room_ids):
-                    continue
-                if state.granted_at is not None and now - state.granted_at < MIN_ON_TIME_SECONDS:
                     continue
                 other_priority, other_deficit = self._priority(radiator)
                 if other_priority <= priority and (
@@ -827,9 +831,12 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ── Actuators ─────────────────────────────────────────────────────────
 
-    async def _async_set_permission(self, entity_id: str, active: bool, reason: str) -> None:
+    async def _async_set_permission(
+        self, entity_id: str, active: bool, reason: str, *, min_on_time: bool = False
+    ) -> None:
         state = self.radiator_states[entity_id]
         state.permission = active
+        state.min_on_time = active and min_on_time
         if active:
             state.granted_at = time.monotonic()
         _LOGGER.info("Radiator %s: permission %s (%s)", entity_id, "granted" if active else "revoked", reason)

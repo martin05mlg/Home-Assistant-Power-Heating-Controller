@@ -58,6 +58,7 @@ class RadiatorState:
     permission: bool = False
     granted_at: float | None = None
     last_command_at: float | None = None
+    min_on_time: bool = False
 
 
 def collect_radiators(options: Mapping[str, Any]) -> dict[str, Radiator]:

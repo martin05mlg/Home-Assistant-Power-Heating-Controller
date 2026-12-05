@@ -25,7 +25,7 @@ flowchart LR
 ```
 
 1. **A room requests heat.** With a 21 °C target and the default tolerances, it starts requesting heat at 20.9 °C and stops at 21.1 °C. The cold and hot tolerances are configurable.
-2. **Primary radiators get power first.** The controller subtracts household consumption and 30-second start reservations from the configured limit. It considers room priority first (1 is highest, 10 lowest), then how far below target each room is. When the requested primaries have power, the controller can start support radiators with the remaining budget.
+2. **Primary radiators get power first.** The controller subtracts household consumption and 30-second start reservations from the configured limit. It considers room priority first (1 is highest, 10 lowest), then how far below target each room is. When no handover is in progress, any remaining budget can start waiting support or shared radiators that fit — even if a larger primary radiator is still waiting — so the contracted power is used as effectively as possible.
 3. **Support radiators give up power first.** If a primary needs 1,000 W and only 900 W is available, switching off a 600 W shared hallway radiator can make room while the original room keeps its primary. The controller confirms the hallway is off and waits for a fresh meter reading before starting the waiting radiator. If supports cannot cover the shortfall, a primary can give up power after at least two minutes for a room with higher priority, or for an equal-priority room at least 1 °C further below its target.
 
 If measured consumption stays above the limit for five seconds, the controller sheds support radiators before primaries, starting with the lowest-priority, least-cold rooms in each group. It waits 20 seconds after shedding before granting new heating permissions. Other appliances can still draw more power than the managed heaters can shed.
@@ -168,6 +168,12 @@ docker run --rm --network none \
 The power-burst test sends 120 readings to a controller with four idle rooms and 15 entities. It measured **1,800 → 240 calls to write entity state** on Home Assistant 2026.11.2, a reduction of 87% in this scenario. Both power sensors still publish every reading in the test.
 
 ## Changelog
+
+### 2.2.3
+
+- Allow waiting support and shared radiators to start using remaining available power even when a higher-priority primary radiator cannot fit (and no power transfer is in progress), maximizing contracted power utilization.
+- Trigger immediate allocation refreshes when freed power is enough for a waiting support radiator, and report room waiting reasons based on the smallest available linked radiator.
+- Protect support radiators started alongside an unmet primary with the minimum on-time before preemption to avoid short-cycling when actual power draw is below rated wattage.
 
 ### 2.2.2
 

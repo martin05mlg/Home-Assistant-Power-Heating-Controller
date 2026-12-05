@@ -138,12 +138,12 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertEqual(result["step_id"], "edit_room")
         return result["flow_id"]
 
-    async def _add_bedroom(self):
+    async def _add_bedroom(self, power_w=1000, priority=1):
         self.hass.states.async_set(BEDROOM, "off")
         self.hass.states.async_set(BEDROOM_TEMP, "23", {"unit_of_measurement": "°C"})
         await self.hass.services.async_call(DOMAIN, "add_room", {
             "room_name": "Bedroom", "heater_type": "switch", "heater_entity": BEDROOM,
-            "temp_sensor": BEDROOM_TEMP, "power_w": 1000, "priority": 1,
+            "temp_sensor": BEDROOM_TEMP, "power_w": power_w, "priority": priority,
         }, blocking=True)
         await self.hass.async_block_till_done()
 
@@ -162,11 +162,11 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertEqual(result["step_id"], "radiator")
         return flow_id
 
-    async def _add_hall(self, entry, rooms):
+    async def _add_hall(self, entry, rooms, power_w=600):
         self.hass.states.async_set(HALL, "off")
         flow_id = await self._open_radiator_form(entry)
         result = await self.hass.config_entries.options.async_configure(flow_id, {
-            "heater_entity": HALL, "room_ids": rooms, "power_w": 600, "radiator_order": 10,
+            "heater_entity": HALL, "room_ids": rooms, "power_w": power_w, "radiator_order": 10,
         })
         self.assertEqual(result["type"], "create_entry", result)
         await self.hass.async_block_till_done()
@@ -560,6 +560,88 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get(HEATER).state, "on")
         self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "not_waiting")
+
+    async def test_support_radiator_uses_remaining_power_when_primary_does_not_fit(self):
+        self._power(2000)
+        entry = await self._setup_room()
+        await self._add_bedroom(power_w=1500, priority=3)
+        coordinator = entry.runtime_data
+        coordinator.radiator_states[HEATER].granted_at -= 121
+        self._power(3800)
+        await self._add_hall(entry, ["office", "bedroom"], power_w=1000)
+
+        self.hass.states.async_set(BEDROOM_TEMP, "16", {"unit_of_measurement": "°C"})
+        await coordinator.async_refresh()
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+        self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
+        self.assertEqual(self.hass.states.get(HALL).state, "off")
+        self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "insufficient_power")
+
+        # 1000 W freed: not enough for Bedroom primary (1500 W), enough for shared Hall (1000 W).
+        self._power(3500)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+        self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
+        self.assertEqual(self.hass.states.get(HALL).state, "on")
+        self.assertTrue(coordinator.radiator_states[HALL].min_on_time)
+        self.assertEqual(coordinator.data["rooms"]["office"]["status"], "heating")
+        self.assertEqual(coordinator.data["rooms"]["bedroom"]["status"], "heating")
+        self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "not_waiting")
+        self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "not_waiting")
+
+        # Anti-flapping: Hall is protected by min_on_time before MIN_ON_TIME_SECONDS elapses.
+        coordinator.radiator_states[HALL].granted_at -= 35
+        self._power(3950)
+        await coordinator.async_refresh()
+        self.assertEqual(self.hass.states.get(HALL).state, "on")
+        self.assertIsNone(coordinator._transfer)
+
+        # Once min_on_time expires, Bedroom primary can preempt Hall and take over.
+        coordinator.radiator_states[HALL].granted_at -= 90
+        await coordinator.async_refresh()
+        self.assertIsNotNone(coordinator._transfer)
+        self.assertEqual(coordinator._transfer.requested, BEDROOM)
+        self.assertEqual(coordinator._transfer.previous, HALL)
+        await asyncio.sleep(0.03)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(HALL).state, "off")
+
+        self._power(2900)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
+        self.assertEqual(self.hass.states.get(HALL).state, "off")
+        self.assertFalse(coordinator.radiator_states[HALL].min_on_time)
+
+    async def test_active_transfer_still_blocks_support_from_stealing_power(self):
+        self._power(2000)
+        entry = await self._setup_room()
+        await self._add_bedroom(power_w=1500, priority=1)
+        await self._add_hall(entry, ["office"], power_w=600)
+        coordinator = entry.runtime_data
+        for state in coordinator.radiator_states.values():
+            if state.granted_at is not None:
+                state.granted_at -= 121
+
+        self._power(4000)
+        extra_support = "switch.office_support"
+        self.hass.states.async_set(extra_support, "off")
+        flow_id = await self._open_radiator_form(entry)
+        result = await self.hass.config_entries.options.async_configure(flow_id, {
+            "heater_entity": extra_support, "room_ids": ["office"], "power_w": 600,
+            "radiator_order": 20,
+        })
+        self.assertEqual(result["type"], "create_entry", result)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(extra_support).state, "off")
+
+        self.shutdown = "no_confirmation"
+        self.hass.states.async_set(BEDROOM_TEMP, "16", {"unit_of_measurement": "°C"})
+        self._power(3500)
+        await coordinator.async_refresh()
+        self.assertIsNotNone(coordinator._transfer)
+        self.assertEqual(coordinator._transfer.requested, BEDROOM)
+        self.assertEqual(coordinator._transfer.previous, HALL)
+        self.assertEqual(self.hass.states.get(extra_support).state, "off")
 
 
 if __name__ == "__main__":
