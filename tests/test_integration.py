@@ -607,6 +607,7 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.states.get(HALL).state, "off")
 
         self._power(2900)
+        await coordinator.async_refresh()
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
         self.assertEqual(self.hass.states.get(HALL).state, "off")
@@ -629,6 +630,7 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
 
         coordinator = entry.runtime_data
+        self._power(4000)
         for state in coordinator.radiator_states.values():
             if state.granted_at is not None:
                 state.granted_at -= 121
@@ -638,11 +640,16 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
 
         self.shutdown = "no_confirmation"
         self.hass.states.async_set(BEDROOM_TEMP, "16", {"unit_of_measurement": "°C"})
-        self._power(3500)
         await coordinator.async_refresh()
         self.assertIsNotNone(coordinator._transfer)
         self.assertEqual(coordinator._transfer.requested, BEDROOM)
         self.assertEqual(coordinator._transfer.previous, HALL)
+
+        # Even with 1000 W available (>= extra_support 600 W), the active transfer blocks extra_support.
+        self._power(3500)
+        await coordinator.async_refresh()
+        await self.hass.async_block_till_done()
+        self.assertIsNotNone(coordinator._transfer)
         self.assertEqual(self.hass.states.get(extra_support).state, "off")
 
 
