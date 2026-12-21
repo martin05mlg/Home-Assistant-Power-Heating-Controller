@@ -817,6 +817,98 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 120, places=6)
         self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 300, places=6)
 
+    async def test_pending_shed_power_prevents_over_shedding_while_meter_lags(self):
+        self._power(2000)
+        entry = await self._setup_room()
+        await self._add_bedroom(power_w=1000, priority=2)
+        coordinator = entry.runtime_data
+        from custom_components.power_heating_controller import coordinator as coord_mod
+
+        self.hass.states.async_set(BEDROOM_TEMP, "18", {"unit_of_measurement": "°C"})
+        await coordinator.async_refresh()
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+        self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
+
+        # Shed BEDROOM (1000 W) for a 400 W excess while sensor.power stays stuck at 4900 W.
+        with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
+            self._power(4900)
+            await asyncio.sleep(0)
+            await asyncio.wait_for(coordinator._overpower_task, timeout=1)
+        await self.hass.async_block_till_done()
+        bedroom_state = coordinator.radiator_states[BEDROOM]
+        self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+        self.assertEqual(bedroom_state.pending_shed_w, 1000.0)
+        self.assertEqual(coordinator._pending_shed_ref, 4900.0)
+
+        # Upward jitter and stale 4900 W readings must not drain credit or shed HEATER.
+        with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
+            for reading in (4920, 4900):
+                self._power(reading)
+                await asyncio.sleep(0)
+            await coordinator.async_refresh()
+            await self.hass.async_block_till_done()
+        self.assertTrue(coordinator._overpower_task.done())
+        self.assertEqual(bedroom_state.pending_shed_w, 1000.0)
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+
+        # A real new overload (5700 - 1000 = 4700 > 4500) must still shed HEATER.
+        with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
+            self._power(5700)
+            await asyncio.sleep(0)
+            task = coordinator._overpower_task
+            self.assertIsNotNone(task)
+            self.assertFalse(task.done())
+            await asyncio.wait_for(task, timeout=1)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(HEATER).state, "off")
+
+    async def test_pending_shed_power_drains_on_meter_drop_and_expires(self):
+        self._power(2000)
+        entry = await self._setup_room()
+        await self._add_bedroom(power_w=1000, priority=2)
+        coordinator = entry.runtime_data
+        from custom_components.power_heating_controller import coordinator as coord_mod
+
+        self.hass.states.async_set(BEDROOM_TEMP, "18", {"unit_of_measurement": "°C"})
+        await coordinator.async_refresh()
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+        self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
+
+        with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
+            self._power(4900)
+            await asyncio.sleep(0)
+            await asyncio.wait_for(coordinator._overpower_task, timeout=1)
+        await self.hass.async_block_till_done()
+        bedroom_state = coordinator.radiator_states[BEDROOM]
+        self.assertEqual(bedroom_state.pending_shed_w, 1000.0)
+
+        # A 700 W drop absorbs 700 W of the credit dynamically (no double-counting).
+        self._power(4200)
+        await asyncio.sleep(0)
+        self.assertEqual(bedroom_state.pending_shed_w, 300.0)
+        self.assertEqual(coordinator._pending_shed_ref, 4200.0)
+
+        # Still under effective limit (4600 - 300 = 4300 <= 4500) before expiry.
+        with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
+            self._power(4600)
+            await asyncio.sleep(0)
+            await coordinator.async_refresh()
+            self.assertEqual(self.hass.states.get(HEATER).state, "on")
+
+            # Once PENDING_SHED_SECONDS expires, real 4600 W > 4500 W triggers shedding of HEATER.
+            bedroom_state.shed_at -= 16
+            await coordinator.async_refresh()
+            task = coordinator._overpower_task
+            self.assertIsNotNone(task)
+            self.assertFalse(task.done())
+            await asyncio.wait_for(task, timeout=1)
+        await self.hass.async_block_till_done()
+        self.assertEqual(bedroom_state.pending_shed_w, 0.0)
+        self.assertEqual(self.hass.states.get(HEATER).state, "off")
+
 
 if __name__ == "__main__":
     main()

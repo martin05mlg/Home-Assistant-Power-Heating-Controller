@@ -60,6 +60,7 @@ class RadiatorState:
     last_command_at: float | None = None
     min_on_time: bool = False
     pending_w: float = 0.0
+    pending_shed_w: float = 0.0
     shed_at: float | None = None
     shed_cooldown_until: float | None = None
     shed_hysteresis_until: float | None = None

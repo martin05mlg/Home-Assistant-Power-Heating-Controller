@@ -91,6 +91,7 @@ from .const import (
     MIN_ON_TIME_SECONDS,
     OVERPOWER_GRACE_SECONDS,
     PENDING_POWER_SECONDS,
+    PENDING_SHED_SECONDS,
     POWER_OK_GRACE_SECONDS,
     PREEMPT_DEFICIT_MARGIN,
     RECONCILE_COOLDOWN_SECONDS,
@@ -212,6 +213,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._shedding = False
         self._last_shed_at: float | None = None
         self._pending_power_ref: float | None = None
+        self._pending_shed_ref: float | None = None
         self._unsub_listeners: list[Any] = []
         self._expected_options: dict[str, Any] | None = None
         self._power_unavailable_logged = False
@@ -570,7 +572,9 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _async_on_state_change(self, event: Event[EventStateChangedData]) -> None:
         entity_id = event.data["entity_id"]
         if entity_id == self.power_sensor:
-            self._update_pending_power(time.monotonic())
+            now = time.monotonic()
+            self._update_pending_power(now)
+            self._update_pending_shed_power(now)
             self._async_check_overpower()
             if self._transfer is not None or self._async_power_freed_for_waiting_room():
                 self._async_schedule_refresh()
@@ -623,25 +627,31 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _async_check_overpower(self) -> None:
         """Start (or cancel) the overpower grace timer based on the measurement."""
         current = self.get_current_power()
+        pending_shed = self._pending_shed_power(time.monotonic()) if current is not None else 0.0
+        effective = None if current is None else current - pending_shed
         task_running = self._overpower_task is not None and not self._overpower_task.done()
 
-        if current is not None and current > self.max_power:
+        if effective is not None and effective > self.max_power:
             if not task_running:
                 _LOGGER.debug(
-                    "Overpower detected: current=%.0fW max=%.0fW excess=%.0fW; starting %ss grace timer",
+                    "Overpower detected: current=%.0fW pending_shed=%.0fW effective=%.0fW max=%.0fW excess=%.0fW; starting %ss grace timer",
                     current,
+                    pending_shed,
+                    effective,
                     self.max_power,
-                    current - self.max_power,
+                    effective - self.max_power,
                     OVERPOWER_GRACE_SECONDS,
                 )
                 self._overpower_task = self.config_entry.async_create_background_task(
                     self.hass, self._async_handle_overpower(), f"{DOMAIN}_overpower"
                 )
-        elif task_running and not self._shedding and current is not None:
+        elif task_running and not self._shedding and effective is not None:
             # Back under the limit during the grace period: nothing to do.
             _LOGGER.debug(
-                "Overpower cleared during grace period: current=%.0fW max=%.0fW",
+                "Overpower cleared during grace period: current=%.0fW pending_shed=%.0fW effective=%.0fW max=%.0fW",
                 current,
+                pending_shed,
+                effective,
                 self.max_power,
             )
             self._overpower_task.cancel()
@@ -660,9 +670,13 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_shed_load(self) -> None:
         """Switch off supports first and only credit a reported shutdown."""
         current = self.get_current_power()
-        if current is None or current <= self.max_power:
+        if current is None:
             return
-        excess = current - self.max_power
+        pending_shed = self._pending_shed_power(time.monotonic())
+        effective = current - pending_shed
+        if effective <= self.max_power:
+            return
+        excess = effective - self.max_power
         victims = sorted(
             (
                 entity_id for entity_id, radiator in self.radiators.items()
@@ -675,8 +689,10 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
 
         _LOGGER.debug(
-            "Load shedding: current=%.0fW max=%.0fW excess=%.0fW victims=%s",
+            "Load shedding: current=%.0fW pending_shed=%.0fW effective=%.0fW max=%.0fW excess=%.0fW victims=%s",
             current,
+            pending_shed,
+            effective,
             self.max_power,
             excess,
             victims,
@@ -686,6 +702,8 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             radiator = self.radiators[entity_id]
             state = self.radiator_states[entity_id]
             prev_granted_at = state.granted_at
+            power_before_off = self.get_current_power()
+            confirmed_off = False
             try:
                 await self._async_confirm_heater_off(radiator)
             except (HomeAssistantError, vol.Invalid, TimeoutError) as err:
@@ -696,6 +714,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     getattr(self.hass.states.get(entity_id), "state", None),
                 )
             else:
+                confirmed_off = True
                 excess -= radiator.power_w
                 state.granted_at = None
                 state.pending_w = 0.0
@@ -720,10 +739,23 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 state.permission = False
                 state.min_on_time = False
                 state.last_command_at = shed_now
+                if confirmed_off:
+                    power_after_off = self.get_current_power()
+                    drop = (
+                        max(0.0, power_before_off - power_after_off)
+                        if power_before_off is not None and power_after_off is not None
+                        else 0.0
+                    )
+                    before_total = sum(st.pending_shed_w for st in self.radiator_states.values())
+                    after_total = self._update_pending_shed_power(shed_now)
+                    absorbed_by_existing = max(0.0, before_total - after_total)
+                    unabsorbed_drop = max(0.0, drop - absorbed_by_existing)
+                    state.pending_shed_w = max(0.0, float(radiator.power_w) - unabsorbed_drop)
                 _LOGGER.debug(
-                    "Shed %s complete (remaining_excess=%.0fW, streak=%d, cooldown=%ds, hysteresis=%ds)",
+                    "Shed %s complete (remaining_excess=%.0fW, pending_shed_w=%.0fW, streak=%d, cooldown=%ds, hysteresis=%ds)",
                     entity_id,
                     excess,
+                    state.pending_shed_w,
                     state.shed_streak,
                     cooldown,
                     hysteresis_duration,
@@ -868,6 +900,69 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _pending_power(self, now: float) -> float:
         return self._update_pending_power(now)
+
+    def _update_pending_shed_power(self, now: float) -> float:
+        current = self.get_current_power()
+        for entity_id, state in self.radiator_states.items():
+            if state.pending_shed_w <= 0:
+                continue
+            eligible = (
+                state.shed_at is not None
+                and now - state.shed_at < PENDING_SHED_SECONDS
+                and not state.permission
+                and self._heater_is_on(self.radiators[entity_id]) is False
+            )
+            if not eligible:
+                if state.shed_at is not None and now - state.shed_at >= PENDING_SHED_SECONDS:
+                    _LOGGER.debug(
+                        "Pending shed credit expired for %s (%.0fW released)",
+                        entity_id,
+                        state.pending_shed_w,
+                    )
+                state.pending_shed_w = 0.0
+
+        active = sorted(
+            (
+                (state.shed_at or 0.0, entity_id, state)
+                for entity_id, state in self.radiator_states.items()
+                if state.pending_shed_w > 0
+            ),
+            key=lambda item: item[0],
+        )
+        if not active:
+            self._pending_shed_ref = current
+            return 0.0
+
+        if current is not None:
+            if self._pending_shed_ref is None:
+                self._pending_shed_ref = current
+            elif current < self._pending_shed_ref:
+                old_ref = self._pending_shed_ref
+                drop = old_ref - current
+                absorbed_total = 0.0
+                for _, _, state in active:
+                    absorbed = min(state.pending_shed_w, drop)
+                    state.pending_shed_w -= absorbed
+                    drop -= absorbed
+                    absorbed_total += absorbed
+                    if drop <= 0:
+                        break
+                self._pending_shed_ref = current
+                remaining = sum(state.pending_shed_w for _, _, state in active)
+                if absorbed_total > 0:
+                    _LOGGER.debug(
+                        "Pending shed credit reduced by %.0fW (current=%.0fW, ref=%.0fW, remaining=%.0fW)",
+                        absorbed_total,
+                        current,
+                        old_ref,
+                        remaining,
+                    )
+                return remaining
+
+        return sum(state.pending_shed_w for _, _, state in active)
+
+    def _pending_shed_power(self, now: float) -> float:
+        return self._update_pending_shed_power(now)
 
     def _demanders(self, radiator: Radiator, *, fresh: bool = False) -> list[str]:
         return [
@@ -1093,6 +1188,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._update_pending_power(now)
             state.granted_at = now
             state.pending_w = float(self.radiators[entity_id].power_w)
+            state.pending_shed_w = 0.0
         state.permission = active
         state.min_on_time = active and min_on_time
         _LOGGER.info("Radiator %s: permission %s (%s)", entity_id, "granted" if active else "revoked", reason)

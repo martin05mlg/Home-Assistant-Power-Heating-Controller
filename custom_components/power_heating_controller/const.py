@@ -3,7 +3,7 @@
 from homeassistant.const import Platform
 
 DOMAIN = "power_heating_controller"
-VERSION = "2.2.4"
+VERSION = "2.2.5"
 MANUFACTURER = "HAPHC"
 
 # ── Config entry keys (global) ─────────────────────────────────────────────
@@ -94,6 +94,9 @@ POWER_OK_GRACE_SECONDS = 20
 # Power of a freshly-granted heater is "reserved" for this long, until the
 # power sensor has had time to reflect the new consumption.
 PENDING_POWER_SECONDS = 30
+# Power of a freshly-shed radiator is provisionally deducted from overpower checks
+# for this long while the power sensor catches up to the drop.
+PENDING_SHED_SECONDS = 15
 # A temperature sensor unavailable for longer than this cuts that room's heating.
 SENSOR_UNAVAILABLE_TIMEOUT = 120
 # A room must have been heating at least this long before it can be preempted.
