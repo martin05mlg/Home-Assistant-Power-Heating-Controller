@@ -3,7 +3,7 @@
 from homeassistant.const import Platform
 
 DOMAIN = "power_heating_controller"
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 MANUFACTURER = "HAPHC"
 
 # ── Config entry keys (global) ─────────────────────────────────────────────
@@ -104,6 +104,16 @@ RECONCILE_COOLDOWN_SECONDS = 30
 HEATER_SHUTDOWN_TIMEOUT = 5
 # Same-priority preemption requires the waiting room to be this much colder (°C).
 PREEMPT_DEFICIT_MARGIN = 1.0
+# Per-radiator cooldown after being shed (doubles on rapid repeated sheds up to max).
+SHED_COOLDOWN_SECONDS = 60
+SHED_MAX_COOLDOWN_SECONDS = 300
+# Window during which a shed radiator requires extra power headroom to restart.
+SHED_HYSTERESIS_SECONDS = 300
+# Minimum and proportional extra headroom required during post-shed hysteresis.
+SHED_HYSTERESIS_MIN_W = 100
+SHED_HYSTERESIS_RATIO = 0.10
+# Fallback reset window for shed backoff when no prior grant timestamp is present.
+SHED_BACKOFF_RESET_SECONDS = 600
 
 # ── Platforms ─────────────────────────────────────────────────────────────
 # climate  → one virtual thermostat per room

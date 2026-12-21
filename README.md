@@ -25,10 +25,10 @@ flowchart LR
 ```
 
 1. **A room requests heat.** With a 21 °C target and the default tolerances, it starts requesting heat at 20.9 °C and stops at 21.1 °C. The cold and hot tolerances are configurable.
-2. **Primary radiators get power first.** The controller subtracts household consumption and 30-second start reservations from the configured limit. It considers room priority first (1 is highest, 10 lowest), then how far below target each room is. When no handover is in progress, any remaining budget can start waiting support or shared radiators that fit — even if a larger primary radiator is still waiting — so the contracted power is used as effectively as possible.
+2. **Primary radiators get power first.** The controller subtracts household consumption and remaining 30-second start reservations from the configured limit. As live consumption rises, reservations shrink dynamically so newly started heaters are not double-counted. It considers room priority first (1 is highest, 10 lowest), then how far below target each room is. When no handover is in progress, any remaining budget can start waiting support or shared radiators that fit — even if a larger primary radiator is still waiting — so the contracted power is used as effectively as possible.
 3. **Support radiators give up power first.** If a primary needs 1,000 W and only 900 W is available, switching off a 600 W shared hallway radiator can make room while the original room keeps its primary. The controller confirms the hallway is off and waits for a fresh meter reading before starting the waiting radiator. If supports cannot cover the shortfall, a primary can give up power after at least two minutes for a room with higher priority, or for an equal-priority room at least 1 °C further below its target.
 
-If measured consumption stays above the limit for five seconds, the controller sheds support radiators before primaries, starting with the lowest-priority, least-cold rooms in each group. It waits 20 seconds after shedding before granting new heating permissions. Other appliances can still draw more power than the managed heaters can shed.
+If measured consumption stays above the limit for five seconds, the controller sheds support radiators before primaries, starting with the lowest-priority, least-cold rooms in each group. It waits 20 seconds after shedding before granting new heating permissions. Each shed radiator also enters a 60-second cooldown that doubles on rapid repeated shedding (up to 5 minutes) and requires extra headroom (10%, minimum 100 W) for 5 minutes before restarting, preventing rapid on/off cycling without blocking other rooms. Other appliances can still draw more power than the managed heaters can shed.
 
 If the power sensor becomes unavailable, new heating permissions pause. If a room's temperature sensor stays unavailable for two minutes, the controller stops heating that room. The controller also periodically checks that heaters match their expected state.
 
@@ -168,6 +168,13 @@ docker run --rm --network none \
 The power-burst test sends 120 readings to a controller with four idle rooms and 15 entities. It measured **1,800 → 240 calls to write entity state** on Home Assistant 2026.11.2, a reduction of 87% in this scenario. Both power sensors still publish every reading in the test.
 
 ## Changelog
+
+### 2.2.4
+
+- Fix false-negative shutdown warnings during load shedding when a `turn_off` service call blocks waiting for a device acknowledgement after Home Assistant has already reported the heater as `off`, preventing unnecessary shedding of additional radiators.
+- Track pending start reservations dynamically as live power consumption rises (with a high-water mark to ignore meter jitter), preventing double-counting and freeing headroom for waiting rooms as soon as the meter reflects a newly started heater.
+- Add per-radiator post-shedding anti-flapping: a 60-second cooldown that doubles on rapid repeated shedding (up to 5 minutes) plus a temporary restart hysteresis margin (10%, minimum 100 W) for 5 minutes, while allowing non-shed rooms to keep using available power after the 20-second global grace period.
+- Add detailed `DEBUG` logging across overpower detection, load shedding, shutdown confirmation, pending-power accounting, transfers, and grant allocation decisions.
 
 ### 2.2.3
 

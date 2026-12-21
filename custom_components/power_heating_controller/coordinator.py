@@ -95,6 +95,12 @@ from .const import (
     PREEMPT_DEFICIT_MARGIN,
     RECONCILE_COOLDOWN_SECONDS,
     SENSOR_UNAVAILABLE_TIMEOUT,
+    SHED_BACKOFF_RESET_SECONDS,
+    SHED_COOLDOWN_SECONDS,
+    SHED_HYSTERESIS_MIN_W,
+    SHED_HYSTERESIS_RATIO,
+    SHED_HYSTERESIS_SECONDS,
+    SHED_MAX_COOLDOWN_SECONDS,
     STATUS_DISABLED,
     STATUS_HEATING,
     STATUS_IDLE,
@@ -205,6 +211,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._overpower_task: asyncio.Task | None = None
         self._shedding = False
         self._last_shed_at: float | None = None
+        self._pending_power_ref: float | None = None
         self._unsub_listeners: list[Any] = []
         self._expected_options: dict[str, Any] | None = None
         self._power_unavailable_logged = False
@@ -301,7 +308,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.room_radiators.setdefault(room_id, []).append(entity_id)
 
     def _room_waiting_reason(
-        self, room_id: str, available: float | None, power_block: str | None
+        self, room_id: str, available: float | None, power_block: str | None, now: float
     ) -> str:
         """Describe what is preventing this room from heating."""
         cfg = self.room_configs[room_id]
@@ -327,7 +334,14 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ]
         if not available_radiators:
             return WAIT_RADIATOR
-        needed_power = min(radiator.power_w for radiator in available_radiators)
+        ready_radiators = [
+            radiator
+            for radiator in available_radiators
+            if not self._in_radiator_shed_cooldown(radiator.heater_entity, now)
+        ]
+        if not ready_radiators:
+            return WAIT_COOLDOWN
+        needed_power = min(self._required_power(radiator, now) for radiator in ready_radiators)
         if available is not None and available < needed_power:
             return WAIT_POWER
         return WAIT_ALLOCATION
@@ -451,31 +465,79 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_confirm_heater_off(self, cfg: Radiator) -> None:
         """Wait for the switch or climate entity to report that it is off."""
-        state = self.hass.states.get(cfg.heater_entity)
         if (
-            state is not None
-            and state.state == STATE_OFF
+            self._heater_is_on(cfg) is False
             and not self.radiator_states[cfg.heater_entity].permission
         ):
             return
 
+        was_off = self._heater_is_on(cfg) is False
+        started_at = time.monotonic()
         state_changed = asyncio.Event()
 
         @callback
         def _async_heater_changed(_event: Event[EventStateChangedData]) -> None:
             state_changed.set()
 
+        @callback
+        def _consume_turn_off_result(task: asyncio.Task[None]) -> None:
+            if task.cancelled():
+                return
+            err = task.exception()
+            if err is not None:
+                _LOGGER.debug(
+                    "Turn-off call for %s finished with error after confirmation: %s",
+                    cfg.heater_entity,
+                    err,
+                )
+
         unsubscribe = async_track_state_change_event(
             self.hass, [cfg.heater_entity], _async_heater_changed
         )
+        call_task = asyncio.create_task(self._async_turn_heater_off(cfg, blocking=True))
+        call_task.add_done_callback(lambda _task: state_changed.set())
+        call_checked = False
         try:
             async with asyncio.timeout(HEATER_SHUTDOWN_TIMEOUT):
-                await self._async_turn_heater_off(cfg, blocking=True)
-                while (state := self.hass.states.get(cfg.heater_entity)) is None or state.state != STATE_OFF:
+                while True:
+                    if not call_checked and call_task.done():
+                        call_checked = True
+                        call_task.result()
+                    if self._heater_is_on(cfg) is False and (not was_off or call_checked):
+                        _LOGGER.debug(
+                            "Confirmed %s off in %.3fs (service_call_done=%s)",
+                            cfg.heater_entity,
+                            time.monotonic() - started_at,
+                            call_task.done(),
+                        )
+                        return
                     state_changed.clear()
                     await state_changed.wait()
+        except TimeoutError:
+            if self._heater_is_on(cfg) is False:
+                _LOGGER.debug(
+                    "Confirmed %s off at timeout boundary after %.3fs (service_call_done=%s)",
+                    cfg.heater_entity,
+                    time.monotonic() - started_at,
+                    call_task.done(),
+                )
+                return
+            if not call_task.done():
+                call_task.cancel()
+            raise
         finally:
             unsubscribe()
+            if call_task.done():
+                if not call_checked and not call_task.cancelled():
+                    err = call_task.exception()
+                    if err is not None:
+                        _LOGGER.debug(
+                            "Turn-off call for %s ended with error: %s",
+                            cfg.heater_entity,
+                            err,
+                        )
+            else:
+                call_task.add_done_callback(_consume_turn_off_result)
 
     async def async_set_max_power(self, watts: float) -> None:
         """Change the contracted power limit (persisted)."""
@@ -508,6 +570,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _async_on_state_change(self, event: Event[EventStateChangedData]) -> None:
         entity_id = event.data["entity_id"]
         if entity_id == self.power_sensor:
+            self._update_pending_power(time.monotonic())
             self._async_check_overpower()
             if self._transfer is not None or self._async_power_freed_for_waiting_room():
                 self._async_schedule_refresh()
@@ -541,12 +604,17 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @callback
     def _async_power_freed_for_waiting_room(self) -> bool:
-        waiting = self._waiting_radiators()
-        if not waiting or self._in_power_ok_grace(time.monotonic()):
+        now = time.monotonic()
+        waiting = [
+            radiator
+            for radiator in self._waiting_radiators()
+            if not self._in_radiator_shed_cooldown(radiator.heater_entity, now)
+        ]
+        if not waiting or self._in_power_ok_grace(now):
             return False
         available = self.get_available_power()
         return available is not None and available >= min(
-            radiator.power_w for radiator in waiting
+            self._required_power(radiator, now) for radiator in waiting
         )
 
     # ── Overpower handling ────────────────────────────────────────────────
@@ -559,11 +627,23 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if current is not None and current > self.max_power:
             if not task_running:
+                _LOGGER.debug(
+                    "Overpower detected: current=%.0fW max=%.0fW excess=%.0fW; starting %ss grace timer",
+                    current,
+                    self.max_power,
+                    current - self.max_power,
+                    OVERPOWER_GRACE_SECONDS,
+                )
                 self._overpower_task = self.config_entry.async_create_background_task(
                     self.hass, self._async_handle_overpower(), f"{DOMAIN}_overpower"
                 )
         elif task_running and not self._shedding and current is not None:
             # Back under the limit during the grace period: nothing to do.
+            _LOGGER.debug(
+                "Overpower cleared during grace period: current=%.0fW max=%.0fW",
+                current,
+                self.max_power,
+            )
             self._overpower_task.cancel()
             self._overpower_task = None
 
@@ -594,23 +674,63 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning("Over power budget by %.0f W with no managed radiator running", excess)
             return
 
+        _LOGGER.debug(
+            "Load shedding: current=%.0fW max=%.0fW excess=%.0fW victims=%s",
+            current,
+            self.max_power,
+            excess,
+            victims,
+        )
         self._last_shed_at = time.monotonic()
         for entity_id in victims:
             radiator = self.radiators[entity_id]
             state = self.radiator_states[entity_id]
+            prev_granted_at = state.granted_at
             try:
                 await self._async_confirm_heater_off(radiator)
-            except (HomeAssistantError, vol.Invalid, TimeoutError):
-                _LOGGER.warning("Radiator %s did not confirm shutdown during load shedding", entity_id)
+            except (HomeAssistantError, vol.Invalid, TimeoutError) as err:
+                _LOGGER.warning(
+                    "Radiator %s did not confirm shutdown during load shedding (%s; state=%s)",
+                    entity_id,
+                    type(err).__name__,
+                    getattr(self.hass.states.get(entity_id), "state", None),
+                )
             else:
                 excess -= radiator.power_w
                 state.granted_at = None
+                state.pending_w = 0.0
             finally:
+                shed_now = time.monotonic()
+                was_recent_restart = (
+                    state.shed_at is not None
+                    and (
+                        (prev_granted_at is not None and shed_now - prev_granted_at < MIN_ON_TIME_SECONDS)
+                        or (prev_granted_at is None and shed_now - state.shed_at < SHED_BACKOFF_RESET_SECONDS)
+                    )
+                )
+                state.shed_streak = state.shed_streak + 1 if was_recent_restart else 1
+                cooldown = min(
+                    SHED_COOLDOWN_SECONDS * (2 ** (state.shed_streak - 1)),
+                    SHED_MAX_COOLDOWN_SECONDS,
+                )
+                hysteresis_duration = max(SHED_HYSTERESIS_SECONDS, cooldown + SHED_COOLDOWN_SECONDS)
+                state.shed_at = shed_now
+                state.shed_cooldown_until = shed_now + cooldown
+                state.shed_hysteresis_until = shed_now + hysteresis_duration
                 state.permission = False
                 state.min_on_time = False
-                state.last_command_at = time.monotonic()
+                state.last_command_at = shed_now
+                _LOGGER.debug(
+                    "Shed %s complete (remaining_excess=%.0fW, streak=%d, cooldown=%ds, hysteresis=%ds)",
+                    entity_id,
+                    excess,
+                    state.shed_streak,
+                    cooldown,
+                    hysteresis_duration,
+                )
             if excess <= 0:
                 break
+        self._last_shed_at = time.monotonic()
 
     # ── Control cycle ─────────────────────────────────────────────────────
 
@@ -669,19 +789,85 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _in_power_ok_grace(self, now: float) -> bool:
         return self._last_shed_at is not None and now - self._last_shed_at < POWER_OK_GRACE_SECONDS
 
-    def _pending_power(self, now: float) -> float:
+    def _in_radiator_shed_cooldown(self, entity_id: str, now: float) -> bool:
+        until = self.radiator_states[entity_id].shed_cooldown_until
+        return until is not None and now < until
+
+    def _shed_hysteresis_margin(self, radiator: Radiator, now: float) -> float:
+        until = self.radiator_states[radiator.heater_entity].shed_hysteresis_until
+        if until is None or now >= until:
+            return 0.0
+        return float(max(SHED_HYSTERESIS_MIN_W, round(radiator.power_w * SHED_HYSTERESIS_RATIO)))
+
+    def _required_power(self, radiator: Radiator, now: float) -> float:
+        return radiator.power_w + self._shed_hysteresis_margin(radiator, now)
+
+    def _update_pending_power(self, now: float) -> float:
+        current = self.get_current_power()
         transferring = self._transfer.previous if self._transfer is not None else None
-        return sum(
-            self.radiators[entity_id].power_w
-            for entity_id, state in self.radiator_states.items()
-            if state.granted_at is not None
-            and now - state.granted_at < PENDING_POWER_SECONDS
-            and (
-                state.permission
-                or entity_id == transferring
-                or self._heater_is_on(self.radiators[entity_id]) is not False
+        for entity_id, state in self.radiator_states.items():
+            if state.pending_w <= 0:
+                continue
+            eligible = (
+                state.granted_at is not None
+                and now - state.granted_at < PENDING_POWER_SECONDS
+                and (
+                    state.permission
+                    or entity_id == transferring
+                    or self._heater_is_on(self.radiators[entity_id]) is not False
+                )
             )
+            if not eligible:
+                if state.granted_at is not None and now - state.granted_at >= PENDING_POWER_SECONDS:
+                    _LOGGER.debug(
+                        "Pending reservation expired for %s (%.0fW released)",
+                        entity_id,
+                        state.pending_w,
+                    )
+                state.pending_w = 0.0
+
+        active = sorted(
+            (
+                (state.granted_at or 0.0, entity_id, state)
+                for entity_id, state in self.radiator_states.items()
+                if state.pending_w > 0
+            ),
+            key=lambda item: item[0],
         )
+        if not active:
+            self._pending_power_ref = current
+            return 0.0
+
+        if current is not None:
+            if self._pending_power_ref is None:
+                self._pending_power_ref = current
+            elif current > self._pending_power_ref:
+                old_ref = self._pending_power_ref
+                rise = current - old_ref
+                absorbed_total = 0.0
+                for _, _, state in active:
+                    absorbed = min(state.pending_w, rise)
+                    state.pending_w -= absorbed
+                    rise -= absorbed
+                    absorbed_total += absorbed
+                    if rise <= 0:
+                        break
+                self._pending_power_ref = current
+                remaining = sum(state.pending_w for _, _, state in active)
+                if absorbed_total > 0:
+                    _LOGGER.debug(
+                        "Pending power reduced by %.0fW (current=%.0fW, ref=%.0fW, remaining=%.0fW)",
+                        absorbed_total,
+                        current,
+                        old_ref,
+                        remaining,
+                    )
+                return remaining
+
+        return sum(state.pending_w for _, _, state in active)
+
+    def _pending_power(self, now: float) -> float:
+        return self._update_pending_power(now)
 
     def _demanders(self, radiator: Radiator, *, fresh: bool = False) -> list[str]:
         return [
@@ -727,6 +913,11 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 and (transfer.last_power_report is None or power.last_reported > transfer.last_power_report)
             )
         ):
+            _LOGGER.debug(
+                "Clearing power transfer %s -> %s",
+                transfer.previous,
+                transfer.requested,
+            )
             self._transfer = None
 
     async def _async_grant_permissions(self, now: float) -> None:
@@ -739,22 +930,56 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._power_unavailable_logged = False
 
         if current > self.max_power or self._shedding or self._in_power_ok_grace(now):
+            _LOGGER.debug(
+                "Grant cycle paused (current=%.0fW, max=%.0fW, shedding=%s, global_cooldown=%s)",
+                current,
+                self.max_power,
+                self._shedding,
+                self._in_power_ok_grace(now),
+            )
             return
 
         waiting = self._waiting_radiators()
         self._update_transfer({radiator.heater_entity for radiator in waiting})
-        available = self.max_power - current - self._pending_power(now)
+        pending = self._pending_power(now)
+        available = self.max_power - current - pending
         waiting.sort(key=lambda radiator: (not radiator.primary, self._priority(radiator), radiator.order))
+        if waiting:
+            _LOGGER.debug(
+                "Grant cycle: current=%.0fW pending=%.0fW available=%.0fW max=%.0fW waiting=%s transfer=%s",
+                current,
+                pending,
+                available,
+                self.max_power,
+                [radiator.heater_entity for radiator in waiting],
+                f"{self._transfer.previous}->{self._transfer.requested}" if self._transfer else None,
+            )
         unmet_primary = False
         for radiator in waiting:
             entity_id = radiator.heater_entity
             transfer = self._transfer
             if not radiator.primary and transfer is not None:
+                _LOGGER.debug(
+                    "Skipping support %s: active power transfer %s -> %s",
+                    entity_id,
+                    transfer.previous,
+                    transfer.requested,
+                )
                 break
             if self._heater_is_on(radiator) is None:
                 continue
+            if self._in_radiator_shed_cooldown(entity_id, now):
+                remaining_cd = self.radiator_states[entity_id].shed_cooldown_until - now
+                _LOGGER.debug(
+                    "Skipping %s: shed cooldown active (%.0fs remaining)",
+                    entity_id,
+                    remaining_cd,
+                )
+                continue
+            margin = self._shed_hysteresis_margin(radiator, now)
+            required = radiator.power_w + margin
             if (
-                available >= radiator.power_w
+                available >= required
                 and (transfer is None or entity_id not in (transfer.requested, transfer.previous))
             ):
                 await self._async_set_permission(
@@ -765,17 +990,45 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 available -= radiator.power_w
                 continue
+            if transfer is not None and entity_id in (transfer.requested, transfer.previous):
+                _LOGGER.debug(
+                    "Skipping %s: blocked by active transfer %s -> %s",
+                    entity_id,
+                    transfer.previous,
+                    transfer.requested,
+                )
+            elif available < required:
+                _LOGGER.debug(
+                    "Skipping %s: insufficient power (available=%.0fW < required=%.0fW, rated=%dW + hysteresis=%.0fW)",
+                    entity_id,
+                    available,
+                    required,
+                    radiator.power_w,
+                    margin,
+                )
             if not radiator.primary:
                 continue
             unmet_primary = True
             if transfer is None:
-                victim = self._preemption_victim(radiator, radiator.power_w - available, now)
+                victim = self._preemption_victim(radiator, required - available, now)
                 if victim is not None:
                     power_sample = self.hass.states.get(self.power_sensor)
                     self._transfer = PowerTransfer(
                         victim, entity_id, power_sample.last_reported if power_sample else None
                     )
+                    _LOGGER.debug(
+                        "Starting preemption transfer %s -> %s (shortfall=%.0fW)",
+                        victim,
+                        entity_id,
+                        required - available,
+                    )
                     await self._async_set_permission(victim, False, f"power requested by {entity_id}")
+                else:
+                    _LOGGER.debug(
+                        "No eligible preemption victim for %s (shortfall=%.0fW)",
+                        entity_id,
+                        required - available,
+                    )
 
     def _preemption_victim(self, requested: Radiator, shortfall: float, now: float) -> str | None:
         """Choose the first radiator to stop if eligible loads can cover the shortfall."""
@@ -835,10 +1088,13 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, entity_id: str, active: bool, reason: str, *, min_on_time: bool = False
     ) -> None:
         state = self.radiator_states[entity_id]
+        if active:
+            now = time.monotonic()
+            self._update_pending_power(now)
+            state.granted_at = now
+            state.pending_w = float(self.radiators[entity_id].power_w)
         state.permission = active
         state.min_on_time = active and min_on_time
-        if active:
-            state.granted_at = time.monotonic()
         _LOGGER.info("Radiator %s: permission %s (%s)", entity_id, "granted" if active else "revoked", reason)
         await self._async_apply_heater(entity_id, active)
 
@@ -993,7 +1249,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "name": cfg.room_name,
                     "enabled": cfg.enabled,
                     "status": self.room_status(room_id),
-                    "waiting_reason": self._room_waiting_reason(room_id, available, power_block),
+                    "waiting_reason": self._room_waiting_reason(room_id, available, power_block, now),
                     "demand": self.room_states[room_id].demand,
                     "permission": self.room_has_permission(room_id),
                     "deficit": self.room_states[room_id].deficit,
