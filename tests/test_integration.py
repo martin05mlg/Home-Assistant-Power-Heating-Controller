@@ -772,8 +772,8 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
         self.assertEqual(self.hass.states.get(HEATER).state, "on")
         self.assertEqual(bedroom_state.shed_streak, 1)
-        self.assertEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 60)
-        self.assertEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 300)
+        self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 60, places=6)
+        self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 300, places=6)
 
         # After global 20s cooldown expires, BEDROOM stays in per-radiator cooldown,
         # while non-shed Kitchen can still start immediately.
@@ -814,8 +814,8 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
         self.assertEqual(bedroom_state.shed_streak, 2)
-        self.assertEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 120)
-        self.assertEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 300)
+        self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 120, places=6)
+        self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 300, places=6)
 
 
 if __name__ == "__main__":
