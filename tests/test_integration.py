@@ -513,54 +513,54 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         await self._add_bedroom()
         await self._add_hall(entry, ["office", "bedroom"])
         coordinator = entry.runtime_data
-
-        self.hass.states.async_set(HEATER, "unavailable")
-        self._temperature(18)
-        self.hass.states.async_set(BEDROOM_TEMP, "18", {"unit_of_measurement": "°C"})
-        await coordinator.async_refresh()
-        await self.hass.async_block_till_done()
-
-        self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
-        self.assertEqual(self.hass.states.get(HALL).state, "on")
-        self.assertTrue(coordinator.room_has_permission("office"))
-        self.assertTrue(coordinator.room_has_permission("bedroom"))
-        self.assertEqual(coordinator.data["rooms"]["office"]["status"], "heating")
-        self.assertEqual(coordinator.data["rooms"]["bedroom"]["status"], "heating")
-        self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "not_waiting")
-        self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "not_waiting")
-        primary = next(
-            r for r in coordinator.data["rooms"]["office"]["radiators"] if r["entity_id"] == HEATER
-        )
-        self.assertEqual(primary["reported_state"], "unavailable")
-        self.assertFalse(primary["permission"])
-        self.assertTrue(primary["needs_attention"])
-
-        # Release active permissions and verify insufficient_power vs radiator_unavailable.
-        self._temperature(22)
-        self.hass.states.async_set(BEDROOM_TEMP, "23", {"unit_of_measurement": "°C"})
-        await coordinator.async_refresh()
-        await asyncio.sleep(0.03)
-        await self.hass.async_block_till_done()
-        self.assertEqual(self.hass.states.get(HALL).state, "off")
-
-        self._power(4100)
-        self._temperature(18)
-        await coordinator.async_refresh()
-        self.assertEqual(self.hass.states.get(HALL).state, "off")
-        self.assertEqual(coordinator.data["rooms"]["office"]["status"], "waiting")
-        self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "insufficient_power")
-
-        self.hass.states.async_set(HALL, "unavailable")
-        await coordinator.async_refresh()
-        self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "radiator_unavailable")
-
-        # Recovering the primary triggers an immediate refresh and grants permission.
         from custom_components.power_heating_controller import coordinator as coord_mod
 
         with (
             patch.object(coord_mod, "START_STABILITY_PRIMARY_SECONDS", 0),
             patch.object(coord_mod, "START_STABILITY_SUPPORT_SECONDS", 0),
         ):
+            self.hass.states.async_set(HEATER, "unavailable")
+            self._temperature(18)
+            self.hass.states.async_set(BEDROOM_TEMP, "18", {"unit_of_measurement": "°C"})
+            await coordinator.async_refresh()
+            await self.hass.async_block_till_done()
+
+            self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
+            self.assertEqual(self.hass.states.get(HALL).state, "on")
+            self.assertTrue(coordinator.room_has_permission("office"))
+            self.assertTrue(coordinator.room_has_permission("bedroom"))
+            self.assertEqual(coordinator.data["rooms"]["office"]["status"], "heating")
+            self.assertEqual(coordinator.data["rooms"]["bedroom"]["status"], "heating")
+            self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "not_waiting")
+            self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "not_waiting")
+            primary = next(
+                r for r in coordinator.data["rooms"]["office"]["radiators"] if r["entity_id"] == HEATER
+            )
+            self.assertEqual(primary["reported_state"], "unavailable")
+            self.assertFalse(primary["permission"])
+            self.assertTrue(primary["needs_attention"])
+
+            # Release active permissions and verify insufficient_power vs radiator_unavailable.
+            self._temperature(22)
+            self.hass.states.async_set(BEDROOM_TEMP, "23", {"unit_of_measurement": "°C"})
+            await coordinator.async_refresh()
+            await asyncio.sleep(0.03)
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(HALL).state, "off")
+            coordinator.radiator_states[HALL].off_since = None
+
+            self._power(4100)
+            self._temperature(18)
+            await coordinator.async_refresh()
+            self.assertEqual(self.hass.states.get(HALL).state, "off")
+            self.assertEqual(coordinator.data["rooms"]["office"]["status"], "waiting")
+            self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "insufficient_power")
+
+            self.hass.states.async_set(HALL, "unavailable")
+            await coordinator.async_refresh()
+            self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "radiator_unavailable")
+
+            # Recovering the primary triggers an immediate refresh and grants permission.
             self._power(2000)
             self.hass.states.async_set(HEATER, "off")
             await self.hass.async_block_till_done()
@@ -1057,15 +1057,18 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.states.get(HALL).state, "off")
 
         # Overpower load shedding always overrides MIN_ON_TIME_SECONDS.
-        self._power(2000)
+        self.hass.states.async_set(BEDROOM_TEMP, "23", {"unit_of_measurement": "°C"})
+        await coordinator.async_refresh()
+        await asyncio.sleep(0.03)
+        await self.hass.async_block_till_done()
         coordinator.radiator_states[HEATER].off_since = None
         coordinator.radiator_states[HALL].off_since = None
         with (
             patch.object(coord_mod, "START_STABILITY_PRIMARY_SECONDS", 0),
             patch.object(coord_mod, "START_STABILITY_SUPPORT_SECONDS", 0),
         ):
+            self._power(2000)
             self._temperature(19)
-            self.hass.states.async_set(BEDROOM_TEMP, "23", {"unit_of_measurement": "°C"})
             await coordinator.async_refresh()
             await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get(HALL).state, "on")
