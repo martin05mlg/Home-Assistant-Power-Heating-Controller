@@ -6,12 +6,14 @@
         "description": "Select the sensor that measures the total household consumption and set your contracted power limit.",
         "data": {
           "power_sensor": "Power consumption sensor",
+          "voltage_sensor": "Mains voltage sensor (optional)",
           "max_power": "Contracted power limit (W)",
           "cold_tolerance": "Cold tolerance (°C)",
           "hot_tolerance": "Hot tolerance (°C)"
         },
         "data_description": {
           "power_sensor": "Sensor with the whole-house consumption (W or kW, it is converted automatically).",
+          "voltage_sensor": "Optional voltage sensor (V or kV) to predict resistive radiator draw across voltage swings (P = G × V²).",
           "cold_tolerance": "A room starts asking for heat when it is this much below its target.",
           "hot_tolerance": "A room stops heating when it is this much above its target."
         }
@@ -29,7 +31,11 @@
         "description": "Select the heater and the temperature sensor of **{room_name}**.",
         "data": {
           "heater_entity": "Heater entity",
-          "temp_sensor": "Temperature sensor"
+          "temp_sensor": "Temperature sensor",
+          "radiator_power_sensor": "Real power sensor (optional)"
+        },
+        "data_description": {
+          "radiator_power_sensor": "Optional smart-plug power sensor (W or kW). Learns actual draw quickly and skips idle radiators during load shedding."
         }
       },
       "room_settings": {
@@ -89,11 +95,13 @@
           "heater_entity": "Radiator",
           "room_ids": "Linked rooms",
           "power_w": "Rated power (W)",
+          "radiator_power_sensor": "Real power sensor (optional)",
           "radiator_order": "Start order",
           "delete_radiator": "Remove this radiator"
         },
         "data_description": {
           "room_ids": "Select one room for a dedicated radiator or several to share it.",
+          "radiator_power_sensor": "Optional power sensor (W or kW) to learn actual draw and skip idle radiators during load shedding.",
           "radiator_order": "With equal room priority and temperature deficit, lower numbers start first and stop last."
         }
       },
@@ -137,11 +145,13 @@
         "title": "Global settings",
         "data": {
           "power_sensor": "Power consumption sensor",
+          "voltage_sensor": "Mains voltage sensor (optional)",
           "max_power": "Contracted power limit (W)",
           "cold_tolerance": "Cold tolerance (°C)",
           "hot_tolerance": "Hot tolerance (°C)"
         },
         "data_description": {
+          "voltage_sensor": "Optional voltage sensor (V or kV) to predict resistive radiator draw across voltage swings (P = G × V²).",
           "cold_tolerance": "A room starts asking for heat when it is this much below its target.",
           "hot_tolerance": "A room stops heating when it is this much above its target."
         }
@@ -153,6 +163,7 @@
           "room_name": "Room name",
           "heater_entity": "Heater entity",
           "temp_sensor": "Temperature sensor",
+          "radiator_power_sensor": "Real power sensor (optional)",
           "target_temp": "Target temperature (°C)",
           "power_w": "Rated power (W)",
           "priority": "Priority (1–10)",
@@ -162,6 +173,7 @@
           "delete_room": "Delete this room"
         },
         "data_description": {
+          "radiator_power_sensor": "Optional power sensor (W or kW) to learn actual draw and skip idle radiators during load shedding.",
           "hvac_mode_heat": "If you change heaters, you will choose a mode for the new device in the next step.",
           "delete_room": "Open a confirmation step before switching off the heater and removing the room."
         }
@@ -190,7 +202,11 @@
         "description": "Select the heater and the temperature sensor of **{room_name}**.",
         "data": {
           "heater_entity": "Heater entity",
-          "temp_sensor": "Temperature sensor"
+          "temp_sensor": "Temperature sensor",
+          "radiator_power_sensor": "Real power sensor (optional)"
+        },
+        "data_description": {
+          "radiator_power_sensor": "Optional smart-plug power sensor (W or kW). Learns actual draw quickly and skips idle radiators during load shedding."
         }
       },
       "room_settings": {
@@ -332,6 +348,7 @@
         "temp_sensor": { "name": "Temperature sensor", "description": "Sensor reporting the room temperature." },
         "target_temp": { "name": "Target temperature", "description": "Desired temperature." },
         "power_w": { "name": "Rated power", "description": "Rated power of the heater in watts." },
+        "radiator_power_sensor": { "name": "Real power sensor", "description": "Optional power sensor entity for adaptive draw learning and idle detection." },
         "priority": { "name": "Priority", "description": "1 = most important, 10 = least important." },
         "hvac_mode_heat": { "name": "HVAC heat mode", "description": "Mode used to turn a climate heater on (default: heat)." },
         "force_max_temp": { "name": "Force max temperature", "description": "Set a climate heater to its maximum temperature when heating." }

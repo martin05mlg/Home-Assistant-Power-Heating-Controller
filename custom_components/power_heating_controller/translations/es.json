@@ -6,12 +6,14 @@
         "description": "Selecciona el sensor que mide el consumo total de la casa e indica tu potencia contratada.",
         "data": {
           "power_sensor": "Sensor de consumo",
+          "voltage_sensor": "Sensor de voltaje de red (opcional)",
           "max_power": "Potencia contratada (W)",
           "cold_tolerance": "Tolerancia en frío (°C)",
           "hot_tolerance": "Tolerancia en caliente (°C)"
         },
         "data_description": {
           "power_sensor": "Sensor con el consumo de toda la casa (W o kW, se convierte automáticamente).",
+          "voltage_sensor": "Sensor de tensión opcional (V o kV) para predecir el consumo resistivo de cada radiador ante cambios de voltaje (P = G × V²).",
           "cold_tolerance": "Una habitación pide calor cuando está este valor por debajo de su objetivo.",
           "hot_tolerance": "Una habitación deja de calentar cuando está este valor por encima de su objetivo."
         }
@@ -29,7 +31,11 @@
         "description": "Selecciona el calefactor y el sensor de temperatura de **{room_name}**.",
         "data": {
           "heater_entity": "Entidad del calefactor",
-          "temp_sensor": "Sensor de temperatura"
+          "temp_sensor": "Sensor de temperatura",
+          "radiator_power_sensor": "Sensor de potencia real (opcional)"
+        },
+        "data_description": {
+          "radiator_power_sensor": "Sensor de potencia del enchufe (W o kW). Aprende el consumo real rápidamente y evita cortar radiadores en reposo durante un load shedding."
         }
       },
       "room_settings": {
@@ -89,11 +95,13 @@
           "heater_entity": "Radiador",
           "room_ids": "Estancias vinculadas",
           "power_w": "Potencia nominal (W)",
+          "radiator_power_sensor": "Sensor de potencia real (opcional)",
           "radiator_order": "Orden de encendido",
           "delete_radiator": "Eliminar este radiador"
         },
         "data_description": {
           "room_ids": "Selecciona una estancia para un radiador propio, o varias para compartirlo.",
+          "radiator_power_sensor": "Sensor de potencia opcional (W o kW) para aprender el consumo real y omitir radiadores en reposo en load shedding.",
           "radiator_order": "A igualdad de prioridad y diferencia con la temperatura objetivo, los números más bajos se encienden antes y se apagan después."
         }
       },
@@ -137,11 +145,13 @@
         "title": "Ajustes globales",
         "data": {
           "power_sensor": "Sensor de consumo",
+          "voltage_sensor": "Sensor de voltaje de red (opcional)",
           "max_power": "Potencia contratada (W)",
           "cold_tolerance": "Tolerancia en frío (°C)",
           "hot_tolerance": "Tolerancia en caliente (°C)"
         },
         "data_description": {
+          "voltage_sensor": "Sensor de tensión opcional (V o kV) para predecir el consumo resistivo de cada radiador ante cambios de voltaje (P = G × V²).",
           "cold_tolerance": "Una habitación pide calor cuando está este valor por debajo de su objetivo.",
           "hot_tolerance": "Una habitación deja de calentar cuando está este valor por encima de su objetivo."
         }
@@ -153,6 +163,7 @@
           "room_name": "Nombre de la habitación",
           "heater_entity": "Entidad del calefactor",
           "temp_sensor": "Sensor de temperatura",
+          "radiator_power_sensor": "Sensor de potencia real (opcional)",
           "target_temp": "Temperatura objetivo (°C)",
           "power_w": "Potencia nominal (W)",
           "priority": "Prioridad (1–10)",
@@ -162,6 +173,7 @@
           "delete_room": "Eliminar esta habitación"
         },
         "data_description": {
+          "radiator_power_sensor": "Sensor de potencia opcional (W o kW) para aprender el consumo real y omitir radiadores en reposo en load shedding.",
           "hvac_mode_heat": "Si cambias de calefactor, elegirás el modo del nuevo dispositivo en el paso siguiente.",
           "delete_room": "Abre un paso de confirmación antes de apagar el calefactor y eliminar la habitación."
         }
@@ -190,7 +202,11 @@
         "description": "Selecciona el calefactor y el sensor de temperatura de **{room_name}**.",
         "data": {
           "heater_entity": "Entidad del calefactor",
-          "temp_sensor": "Sensor de temperatura"
+          "temp_sensor": "Sensor de temperatura",
+          "radiator_power_sensor": "Sensor de potencia real (opcional)"
+        },
+        "data_description": {
+          "radiator_power_sensor": "Sensor de potencia del enchufe (W o kW). Aprende el consumo real rápidamente y evita cortar radiadores en reposo durante un load shedding."
         }
       },
       "room_settings": {
@@ -332,6 +348,7 @@
         "temp_sensor": { "name": "Sensor de temperatura", "description": "Sensor con la temperatura de la habitación." },
         "target_temp": { "name": "Temperatura objetivo", "description": "Temperatura deseada." },
         "power_w": { "name": "Potencia nominal", "description": "Potencia del calefactor en vatios." },
+        "radiator_power_sensor": { "name": "Sensor de potencia real", "description": "Entidad opcional de potencia para aprendizaje adaptativo y detección de reposo." },
         "priority": { "name": "Prioridad", "description": "1 = más importante, 10 = menos importante." },
         "hvac_mode_heat": { "name": "Modo HVAC para calentar", "description": "Modo usado para encender un calefactor climate (por defecto: heat)." },
         "force_max_temp": { "name": "Forzar temperatura máxima", "description": "Poner el calefactor climate a su temperatura máxima al calentar." }

@@ -13,6 +13,7 @@ from .const import (
     CONF_POWER_W,
     CONF_RADIATORS,
     CONF_RADIATOR_ORDER,
+    CONF_RADIATOR_POWER_SENSOR,
     CONF_ROOM_ID,
     CONF_ROOM_IDS,
     CONF_ROOMS,
@@ -34,6 +35,7 @@ class Radiator:
     room_ids: tuple[str, ...]
     primary: bool
     order: int
+    power_sensor: str | None = None
 
     @classmethod
     def from_dict(
@@ -48,6 +50,7 @@ class Radiator:
             room_ids=room_ids,
             primary=primary,
             order=0 if primary else int(data.get(CONF_RADIATOR_ORDER, 10)),
+            power_sensor=data.get(CONF_RADIATOR_POWER_SENSOR) or None,
         )
 
 
@@ -67,6 +70,8 @@ class RadiatorState:
     shed_streak: int = 0
     off_since: float | None = None
     power_ready_since: float | None = None
+    learned_power_w: float | None = None
+    learned_conductance: float | None = None
 
 
 def collect_radiators(options: Mapping[str, Any]) -> dict[str, Radiator]:

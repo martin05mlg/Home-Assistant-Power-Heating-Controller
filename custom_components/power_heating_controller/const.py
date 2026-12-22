@@ -3,11 +3,12 @@
 from homeassistant.const import Platform
 
 DOMAIN = "power_heating_controller"
-VERSION = "2.2.7"
+VERSION = "2.3.0"
 MANUFACTURER = "HAPHC"
 
 # ── Config entry keys (global) ─────────────────────────────────────────────
 CONF_POWER_SENSOR = "power_sensor"
+CONF_VOLTAGE_SENSOR = "voltage_sensor"
 CONF_MAX_POWER = "max_power"
 CONF_ROOMS = "rooms"
 CONF_RADIATORS = "radiators"
@@ -24,6 +25,7 @@ CONF_HEATER_ENTITY = "heater_entity"
 CONF_TEMP_SENSOR = "temp_sensor"
 CONF_TARGET_TEMP = "target_temp"
 CONF_POWER_W = "power_w"
+CONF_RADIATOR_POWER_SENSOR = "radiator_power_sensor"
 CONF_PRIORITY = "priority"
 CONF_HVAC_MODE_HEAT = "hvac_mode_heat"
 CONF_FORCE_MAX_TEMP = "force_max_temp"
@@ -129,6 +131,24 @@ SHED_EARLY_RELEASE_SURPLUS_W = 300
 SHED_BACKOFF_RESET_SECONDS = 600
 # Overshoot (°C) above target + hot_tolerance that bypasses min-on thermostat hold.
 THERMOSTAT_MAX_OVERSHOOT = 0.5
+
+# ── Adaptive power & voltage learning ─────────────────────────────────────
+# Wait this long after turning a radiator on before sampling its active draw.
+LEARN_WARMUP_SECONDS = 10
+# Minimum active draw (W, or fraction of rated power_w) to count as heating.
+LEARN_MIN_ACTIVE_W = 50
+LEARN_MIN_ACTIVE_RATIO = 0.15
+# Fast-up / moderate-down asymmetric EMA so learning is quick and conservative.
+LEARN_EMA_ALPHA_UP = 0.45
+LEARN_EMA_ALPHA_DOWN = 0.15
+# Plausible bounds for learned power relative to configured rated power_w.
+LEARN_MIN_RATIO = 0.30
+LEARN_MAX_RATIO = 2.00
+# Valid mains voltage range (V) for P = G * V^2 conductance scaling.
+MIN_VALID_VOLTAGE_V = 80.0
+MAX_VALID_VOLTAGE_V = 300.0
+# Below this measured draw (W), a metered radiator is considered idle (e.g. internal thermostat open).
+RADIATOR_IDLE_POWER_W = 20.0
 
 # ── Platforms ─────────────────────────────────────────────────────────────
 # climate  → one virtual thermostat per room

@@ -19,6 +19,7 @@ from .const import (
     CONF_HVAC_MODE_HEAT,
     CONF_POWER_W,
     CONF_PRIORITY,
+    CONF_RADIATOR_POWER_SENSOR,
     CONF_ROOM_ID,
     CONF_ROOM_NAME,
     CONF_ROOMS,
@@ -64,6 +65,7 @@ ADD_ROOM_SCHEMA = vol.Schema(
         vol.Optional(CONF_POWER_W, default=DEFAULT_POWER_W): vol.All(
             vol.Coerce(int), vol.Range(min=MIN_ROOM_POWER, max=MAX_ROOM_POWER)
         ),
+        vol.Optional(CONF_RADIATOR_POWER_SENSOR): vol.Any(None, cv.entity_id),
         vol.Optional(CONF_PRIORITY, default=DEFAULT_PRIORITY): vol.All(
             vol.Coerce(int), vol.Range(min=MIN_PRIORITY, max=MAX_PRIORITY)
         ),
@@ -155,6 +157,7 @@ def async_register_services(hass: HomeAssistant) -> None:
                 CONF_TEMP_SENSOR: call.data[CONF_TEMP_SENSOR],
                 CONF_TARGET_TEMP: call.data[CONF_TARGET_TEMP],
                 CONF_POWER_W: call.data[CONF_POWER_W],
+                CONF_RADIATOR_POWER_SENSOR: call.data.get(CONF_RADIATOR_POWER_SENSOR),
                 CONF_PRIORITY: call.data[CONF_PRIORITY],
                 CONF_HVAC_MODE_HEAT: call.data[CONF_HVAC_MODE_HEAT],
                 CONF_FORCE_MAX_TEMP: call.data[CONF_FORCE_MAX_TEMP],

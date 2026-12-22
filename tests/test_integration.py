@@ -1194,6 +1194,240 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
             self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 90, places=6)
             self.assertIsNone(bedroom_state.shed_hysteresis_until)
 
+    async def test_radiator_power_sensor_learns_real_draw_and_skips_idle_during_shedding(self):
+        heater_power = "sensor.heater_power"
+        bedroom_power = "sensor.bedroom_power"
+        self.hass.states.async_set(
+            heater_power, "0", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        self.hass.states.async_set(
+            bedroom_power, "0", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        self.hass.states.async_set(BEDROOM, "off")
+        self.hass.states.async_set(BEDROOM_TEMP, "23", {"unit_of_measurement": "°C"})
+        self._power(2000)
+
+        flow = self.hass.config_entries.flow
+        result = await flow.async_init(DOMAIN, context={"source": "user"})
+        for step, values in (
+            ("user", {"power_sensor": POWER, "max_power": 4500,
+                      "cold_tolerance": 0.1, "hot_tolerance": 0.1}),
+            ("room_heater_type", {"room_name": "Office", "heater_type": "switch"}),
+            ("room_heater_entity", {
+                "heater_entity": HEATER, "temp_sensor": TEMPERATURE,
+                "radiator_power_sensor": heater_power,
+            }),
+            ("room_settings", {"target_temp": 21, "power_w": 800, "priority": 1}),
+            ("add_another", {"add_another": False}),
+        ):
+            self.assertEqual(result["step_id"], step)
+            result = await flow.async_configure(result["flow_id"], values)
+        entry = result["result"]
+        await self.hass.async_block_till_done()
+
+        await self.hass.services.async_call(DOMAIN, "add_room", {
+            "room_name": "Bedroom", "heater_type": "switch", "heater_entity": BEDROOM,
+            "temp_sensor": BEDROOM_TEMP, "power_w": 1000, "priority": 2,
+            "radiator_power_sensor": bedroom_power,
+        }, blocking=True)
+        await self.hass.async_block_till_done()
+
+        coordinator = entry.runtime_data
+        from custom_components.power_heating_controller import coordinator as coord_mod
+
+        heater_rad = coordinator.radiators[HEATER]
+        heater_state = coordinator.radiator_states[HEATER]
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+
+        # During the 10s warmup, readings must not alter effective power.
+        self.hass.states.async_set(
+            heater_power, "730", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(coordinator.get_effective_power(heater_rad), 800.0)
+
+        # Zero/idle readings after warmup must not alter effective power.
+        heater_state.granted_at -= 11
+        self.hass.states.async_set(
+            heater_power, "0", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(coordinator.get_effective_power(heater_rad), 800.0)
+
+        # First valid active sample seeds immediately.
+        self.hass.states.async_set(
+            heater_power, "730", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(heater_state.learned_power_w, 730.0)
+        self.assertEqual(coordinator.get_effective_power(heater_rad), 730.0)
+        await coordinator.async_refresh()
+        rad_snap = coordinator.data["rooms"]["office"]["radiators"][0]
+        self.assertEqual(rad_snap["effective_power_w"], 730)
+        self.assertEqual(rad_snap["measured_power_w"], 730.0)
+        self.assertEqual(rad_snap["power_sensor"], heater_power)
+
+        # Asymmetric EMA: fast up (+0.45 * 60 = +27), smooth down (-0.15 * 40 = -6).
+        self.hass.states.async_set(
+            heater_power, "790", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await asyncio.sleep(0)
+        self.assertAlmostEqual(heater_state.learned_power_w, 757.0, places=4)
+        self.hass.states.async_set(
+            heater_power, "717", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await asyncio.sleep(0)
+        self.assertAlmostEqual(heater_state.learned_power_w, 751.0, places=4)
+
+        # Learned power (751 W) lets HEATER restart with 770 W available (< 800 W rated).
+        self._temperature(23)
+        await coordinator.async_refresh()
+        await asyncio.sleep(0.03)
+        await self.hass.async_block_till_done()
+        heater_state.off_since = None
+        with (
+            patch.object(coord_mod, "START_STABILITY_PRIMARY_SECONDS", 0),
+            patch.object(coord_mod, "START_STABILITY_SUPPORT_SECONDS", 0),
+        ):
+            self._power(3730)
+            self._temperature(19)
+            await coordinator.async_refresh()
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(HEATER).state, "on")
+
+            # Start BEDROOM too, then mark BEDROOM idle (0 W) past warmup while HEATER draws 750 W.
+            self._power(2000)
+            self.hass.states.async_set(BEDROOM_TEMP, "18", {"unit_of_measurement": "°C"})
+            await coordinator.async_refresh()
+            await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
+        heater_state.granted_at -= 11
+        coordinator.radiator_states[BEDROOM].granted_at -= 11
+        self.hass.states.async_set(
+            heater_power, "750", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        self.hass.states.async_set(
+            bedroom_power, "0", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await asyncio.sleep(0)
+
+        # Overpower shedding skips idle BEDROOM (0 W) and sheds active HEATER, crediting 750 W.
+        with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
+            self._power(4900)
+            await asyncio.sleep(0)
+            await asyncio.wait_for(coordinator._overpower_task, timeout=1)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
+        self.assertEqual(self.hass.states.get(HEATER).state, "off")
+        self.assertAlmostEqual(heater_state.pending_shed_w, 750.0, places=1)
+
+    async def test_voltage_conductance_predicts_power_across_voltage_swings(self):
+        voltage_sensor = "sensor.mains_voltage"
+        heater_power = "sensor.heater_power"
+        self.hass.states.async_set(
+            voltage_sensor, "220", {"device_class": "voltage", "unit_of_measurement": "V"}
+        )
+        self.hass.states.async_set(
+            heater_power, "0", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        self._power(2000)
+
+        flow = self.hass.config_entries.flow
+        result = await flow.async_init(DOMAIN, context={"source": "user"})
+        for step, values in (
+            ("user", {
+                "power_sensor": POWER, "voltage_sensor": voltage_sensor, "max_power": 4500,
+                "cold_tolerance": 0.1, "hot_tolerance": 0.1,
+            }),
+            ("room_heater_type", {"room_name": "Office", "heater_type": "switch"}),
+            ("room_heater_entity", {
+                "heater_entity": HEATER, "temp_sensor": TEMPERATURE,
+                "radiator_power_sensor": heater_power,
+            }),
+            ("room_settings", {"target_temp": 21, "power_w": 1000, "priority": 1}),
+            ("add_another", {"add_another": False}),
+        ):
+            self.assertEqual(result["step_id"], step)
+            result = await flow.async_configure(result["flow_id"], values)
+        entry = result["result"]
+        await self.hass.async_block_till_done()
+
+        coordinator = entry.runtime_data
+        from custom_components.power_heating_controller import coordinator as coord_mod
+
+        heater_rad = coordinator.radiators[HEATER]
+        heater_state = coordinator.radiator_states[HEATER]
+        self.assertEqual(self.hass.states.get(HEATER).state, "on")
+
+        # Learn conductance G = 920 / 220^2 after warmup.
+        heater_state.granted_at -= 11
+        self.hass.states.async_set(
+            heater_power, "920", {"device_class": "power", "unit_of_measurement": "W"}
+        )
+        await asyncio.sleep(0)
+        self.assertAlmostEqual(heater_state.learned_conductance, 920.0 / (220.0 ** 2), places=8)
+        self.assertEqual(coordinator.get_effective_power(heater_rad), 920.0)
+
+        # Turn HEATER off, then raise voltage to 235 V: predicted power rises to 1049.7 W.
+        self._temperature(23)
+        await coordinator.async_refresh()
+        await asyncio.sleep(0.03)
+        await self.hass.async_block_till_done()
+        heater_state.off_since = None
+
+        self.hass.states.async_set(
+            voltage_sensor, "235", {"device_class": "voltage", "unit_of_measurement": "V"}
+        )
+        self.assertAlmostEqual(
+            coordinator.get_effective_power(heater_rad),
+            round(920.0 * (235.0 / 220.0) ** 2, 1),
+            places=1,
+        )
+
+        # With 1000 W available (< 1049.7 W predicted), HEATER waits instead of overloading.
+        with (
+            patch.object(coord_mod, "START_STABILITY_PRIMARY_SECONDS", 0),
+            patch.object(coord_mod, "START_STABILITY_SUPPORT_SECONDS", 0),
+        ):
+            self._power(3500)
+            self._temperature(18)
+            await coordinator.async_refresh()
+            self.assertEqual(self.hass.states.get(HEATER).state, "off")
+            self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "insufficient_power")
+
+            # Dropping voltage back to 220 V lowers prediction to 920 W (<= 1000 W) and starts.
+            self.hass.states.async_set(
+                voltage_sensor, "220", {"device_class": "voltage", "unit_of_measurement": "V"}
+            )
+            await coordinator.async_refresh()
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(HEATER).state, "on")
+
+        # kV unit conversion and invalid voltage fallback to learned_power_w.
+        self.hass.states.async_set(
+            voltage_sensor, "0.22", {"device_class": "voltage", "unit_of_measurement": "kV"}
+        )
+        self.assertAlmostEqual(coordinator.get_current_voltage(), 220.0, places=3)
+        for bad in ("nan", "10"):
+            self.hass.states.async_set(
+                voltage_sensor, bad, {"device_class": "voltage", "unit_of_measurement": "V"}
+            )
+            self.assertIsNone(coordinator.get_current_voltage())
+            self.assertEqual(coordinator.get_effective_power(heater_rad), 920.0)
+
+        # Clearing optional voltage_sensor in options flow succeeds cleanly.
+        options = self.hass.config_entries.options
+        flow_res = await options.async_init(entry.entry_id)
+        flow_id = flow_res["flow_id"]
+        flow_res = await options.async_configure(flow_id, {"next_step_id": "global"})
+        self.assertEqual(flow_res["step_id"], "global")
+        flow_res = await options.async_configure(flow_id, {
+            "power_sensor": POWER, "max_power": 4500,
+            "cold_tolerance": 0.1, "hot_tolerance": 0.1,
+        })
+        self.assertEqual(flow_res["type"], "create_entry")
+        self.assertIsNone(entry.options["voltage_sensor"])
+
 
 if __name__ == "__main__":
     main()

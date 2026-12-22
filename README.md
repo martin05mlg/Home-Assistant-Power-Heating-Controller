@@ -65,8 +65,8 @@ After installing, use the setup button or go to **Settings → Devices & service
 
 | Configure | What to provide |
 | --- | --- |
-| Whole home | An instantaneous power sensor in W or kW and the power limit in W. You can also adjust the cold and hot tolerances. |
-| Each room | A room name, a temperature sensor, and a primary radiator controlled by a `switch` or `climate` entity. |
+| Whole home | An instantaneous power sensor in W or kW and the power limit in W. You can also adjust the cold and hot tolerances, and optionally add a mains voltage sensor (V or kV) to predict resistive radiator draw across voltage swings (`P = G × V²`). |
+| Each room | A room name, a temperature sensor, and a primary radiator controlled by a `switch` or `climate` entity. You can optionally add a per-radiator power sensor (W or kW) to learn actual draw quickly in memory and skip idle radiators during load shedding and preemption. |
 | Heating preferences | The primary radiator's rated power in W, the room target temperature, and its priority from 1 to 10. |
 
 The controller converts supported temperature units to °C and supported power units to W. Missing units retain the legacy defaults of °C and W. Non-finite values and unsupported units are treated as unavailable readings.
@@ -168,6 +168,13 @@ docker run --rm --network none \
 The power-burst test sends 120 readings to a controller with four idle rooms and 15 entities. It measured **1,800 → 240 calls to write entity state** on Home Assistant 2026.11.2, a reduction of 87% in this scenario. Both power sensors still publish every reading in the test.
 
 ## Changelog
+
+### 2.3.0
+
+- Add optional per-radiator real power sensors (`radiator_power_sensor`) across setup, room editing, support/shared radiators, and the `add_room` service. Active consumption is learned quickly in memory via a conservative asymmetric EMA (fast up, smooth down) after a 10-second warmup, ignoring `0 W` / thermostat-open readings.
+- Add an optional global mains voltage sensor (`voltage_sensor`) to learn each metered radiator's effective conductance (`G = P / V²`) and predict real power draw across voltage swings even while the radiator is off, falling back cleanly to learned EMA power or rated `power_w` when unavailable.
+- Skip metered radiators drawing `< 20 W` during load shedding and preemption, and credit actual releasable watts instead of rated wattage when shedding.
+- Expose `effective_power_w` (and `power_sensor` / `measured_power_w` when configured) in each room's `radiators` status attribute without extra entity state writes on raw plug or voltage sensor ticks.
 
 ### 2.2.7
 

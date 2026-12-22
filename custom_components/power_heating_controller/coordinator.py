@@ -51,6 +51,7 @@ from homeassistant.const import (
     STATE_ON,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
+    UnitOfElectricPotential,
     UnitOfPower,
     UnitOfTemperature,
 )
@@ -58,7 +59,11 @@ from homeassistant.core import Event, EventStateChangedData, HomeAssistant, call
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
-from homeassistant.util.unit_conversion import PowerConverter, TemperatureConverter
+from homeassistant.util.unit_conversion import (
+    ElectricPotentialConverter,
+    PowerConverter,
+    TemperatureConverter,
+)
 
 from .const import (
     CONF_COLD_TOLERANCE,
@@ -76,6 +81,7 @@ from .const import (
     CONF_ROOMS,
     CONF_TARGET_TEMP,
     CONF_TEMP_SENSOR,
+    CONF_VOLTAGE_SENSOR,
     COORDINATOR_UPDATE_INTERVAL,
     DEFAULT_COLD_TOLERANCE,
     DEFAULT_HOT_TOLERANCE,
@@ -87,14 +93,26 @@ from .const import (
     FALLBACK_HEATER_MAX_TEMP,
     HEATER_SHUTDOWN_TIMEOUT,
     HEATER_TYPE_CLIMATE,
+    LEARN_EMA_ALPHA_DOWN,
+    LEARN_EMA_ALPHA_UP,
+    LEARN_MIN_ACTIVE_RATIO,
+    LEARN_MIN_ACTIVE_W,
+    LEARN_MIN_RATIO,
+    LEARN_MAX_RATIO,
+    LEARN_WARMUP_SECONDS,
     MAX_PRIORITY,
+    MAX_ROOM_POWER,
+    MAX_VALID_VOLTAGE_V,
     MIN_OFF_TIME_SECONDS,
     MIN_ON_TIME_SECONDS,
+    MIN_ROOM_POWER,
+    MIN_VALID_VOLTAGE_V,
     OVERPOWER_GRACE_SECONDS,
     PENDING_POWER_SECONDS,
     PENDING_SHED_SECONDS,
     POWER_OK_GRACE_SECONDS,
     PREEMPT_DEFICIT_MARGIN,
+    RADIATOR_IDLE_POWER_W,
     RECONCILE_COOLDOWN_SECONDS,
     SENSOR_UNAVAILABLE_TIMEOUT,
     SHED_BACKOFF_RESET_SECONDS,
@@ -201,6 +219,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.hot_tolerance: float = float(
             options.get(CONF_HOT_TOLERANCE, DEFAULT_HOT_TOLERANCE)
         )
+        self.voltage_sensor: str | None = options.get(CONF_VOLTAGE_SENSOR) or None
         self.room_configs: dict[str, RoomConfig] = {}
         for room in options.get(CONF_ROOMS, []):
             cfg = RoomConfig.from_dict(room)
@@ -231,8 +250,15 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_setup(self) -> None:
         """Register state listeners (non-blocking)."""
         entities = {self.power_sensor}
+        if self.voltage_sensor:
+            entities.add(self.voltage_sensor)
         entities.update(cfg.temp_sensor for cfg in self.room_configs.values())
         entities.update(self.radiators)
+        entities.update(
+            radiator.power_sensor
+            for radiator in self.radiators.values()
+            if radiator.power_sensor
+        )
         self._unsub_listeners.append(
             async_track_state_change_event(
                 self.hass, sorted(entities), self._async_on_state_change
@@ -260,9 +286,9 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return True if the room exists."""
         return room_id in self.room_configs
 
-    def get_current_power(self) -> float | None:
-        """Return the measured household consumption in W (None if unknown)."""
-        state = self.hass.states.get(self.power_sensor)
+    def _read_power_sensor(self, entity_id: str) -> float | None:
+        """Read a power sensor and convert supported units to W."""
+        state = self.hass.states.get(entity_id)
         if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
             return None
         try:
@@ -276,6 +302,122 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except (HomeAssistantError, KeyError, TypeError, ValueError):
                 return None
         return value if isfinite(value) else None
+
+    def get_current_power(self) -> float | None:
+        """Return the measured household consumption in W (None if unknown)."""
+        return self._read_power_sensor(self.power_sensor)
+
+    def get_radiator_power(self, entity_id: str) -> float | None:
+        """Return the measured consumption of a radiator in W (None if unknown)."""
+        radiator = self.radiators.get(entity_id)
+        if radiator is None or not radiator.power_sensor:
+            return None
+        value = self._read_power_sensor(radiator.power_sensor)
+        if value is None or value < 0:
+            return None
+        return value
+
+    def get_current_voltage(self) -> float | None:
+        """Return the measured mains voltage in V (None if unconfigured/invalid)."""
+        if not self.voltage_sensor:
+            return None
+        state = self.hass.states.get(self.voltage_sensor)
+        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return None
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            return None
+        unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+        if unit and unit != UnitOfElectricPotential.VOLT:
+            try:
+                value = ElectricPotentialConverter.convert(
+                    value, unit, UnitOfElectricPotential.VOLT
+                )
+            except (HomeAssistantError, KeyError, TypeError, ValueError):
+                return None
+        if not isfinite(value) or not (MIN_VALID_VOLTAGE_V <= value <= MAX_VALID_VOLTAGE_V):
+            return None
+        return value
+
+    def get_effective_power(self, radiator: Radiator) -> float:
+        """Return adaptive predicted power in W (conductance * V^2, learned EMA, or rated)."""
+        state = self.radiator_states[radiator.heater_entity]
+        voltage = self.get_current_voltage()
+        if state.learned_conductance is not None and voltage is not None:
+            raw = state.learned_conductance * (voltage ** 2)
+        elif state.learned_power_w is not None:
+            raw = state.learned_power_w
+        else:
+            return float(radiator.power_w)
+        low = max(MIN_ROOM_POWER, radiator.power_w * LEARN_MIN_RATIO)
+        high = min(MAX_ROOM_POWER, radiator.power_w * LEARN_MAX_RATIO)
+        return round(min(max(raw, low), high), 1)
+
+    def _update_radiator_power_learning(self, entity_id: str, now: float) -> None:
+        """Learn real active draw and effective conductance (P / V^2) from plug meters."""
+        radiator = self.radiators.get(entity_id)
+        if radiator is None or not radiator.power_sensor:
+            return
+        state = self.radiator_states[entity_id]
+        if (
+            not state.permission
+            or self._heater_is_on(radiator) is not True
+            or state.granted_at is None
+            or now - state.granted_at < LEARN_WARMUP_SECONDS
+        ):
+            return
+        measured = self.get_radiator_power(entity_id)
+        min_active = max(LEARN_MIN_ACTIVE_W, radiator.power_w * LEARN_MIN_ACTIVE_RATIO)
+        if measured is None or measured < min_active:
+            return
+
+        prev_power = state.learned_power_w
+        if prev_power is None:
+            state.learned_power_w = measured
+        else:
+            alpha = LEARN_EMA_ALPHA_UP if measured > prev_power else LEARN_EMA_ALPHA_DOWN
+            state.learned_power_w = prev_power + alpha * (measured - prev_power)
+
+        voltage = self.get_current_voltage()
+        if voltage is not None:
+            sample_g = measured / (voltage ** 2)
+            prev_g = state.learned_conductance
+            if prev_g is None:
+                state.learned_conductance = sample_g
+            else:
+                alpha_g = LEARN_EMA_ALPHA_UP if sample_g > prev_g else LEARN_EMA_ALPHA_DOWN
+                state.learned_conductance = prev_g + alpha_g * (sample_g - prev_g)
+
+        if prev_power is None or abs(state.learned_power_w - prev_power) >= 5.0:
+            _LOGGER.debug(
+                "Learned power for %s: %.1fW (sample=%.1fW, rated=%dW, voltage=%s)",
+                entity_id,
+                state.learned_power_w,
+                measured,
+                radiator.power_w,
+                f"{voltage:.1f}V" if voltage is not None else "n/a",
+            )
+
+    def _is_metered_idle(self, entity_id: str, now: float) -> bool:
+        """Return True if a metered radiator is past warmup and drawing negligible power."""
+        radiator = self.radiators.get(entity_id)
+        if radiator is None or not radiator.power_sensor:
+            return False
+        state = self.radiator_states[entity_id]
+        if state.granted_at is not None and now - state.granted_at < LEARN_WARMUP_SECONDS:
+            return False
+        measured = self.get_radiator_power(entity_id)
+        return measured is not None and measured < RADIATOR_IDLE_POWER_W
+
+    def _releasable_power(self, entity_id: str, now: float) -> float:
+        """Estimate the actual W freed right now by turning off a radiator."""
+        if self._is_metered_idle(entity_id, now):
+            return 0.0
+        measured = self.get_radiator_power(entity_id)
+        if measured is not None and measured >= RADIATOR_IDLE_POWER_W:
+            return measured
+        return self.get_effective_power(self.radiators[entity_id])
 
     def get_available_power(self) -> float | None:
         """Return the power that can still be granted (None if unknown).
@@ -313,9 +455,12 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _index_radiators(self) -> None:
         self.room_radiators: dict[str, list[str]] = {}
+        self._power_sensor_radiators: dict[str, list[str]] = {}
         for entity_id, radiator in self.radiators.items():
             for room_id in radiator.room_ids:
                 self.room_radiators.setdefault(room_id, []).append(entity_id)
+            if radiator.power_sensor:
+                self._power_sensor_radiators.setdefault(radiator.power_sensor, []).append(entity_id)
 
     def _room_waiting_reason(
         self, room_id: str, available: float | None, power_block: str | None, now: float
@@ -598,6 +743,22 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._async_publish()
             return
 
+        if entity_id == self.voltage_sensor:
+            now = time.monotonic()
+            self._update_start_stability(now)
+            if self._async_power_freed_for_waiting_room():
+                self._async_schedule_refresh()
+            return
+
+        if entity_id in self._power_sensor_radiators:
+            now = time.monotonic()
+            for radiator_id in self._power_sensor_radiators[entity_id]:
+                self._update_radiator_power_learning(radiator_id, now)
+            self._update_start_stability(now)
+            if self._async_power_freed_for_waiting_room():
+                self._async_schedule_refresh()
+            return
+
         if entity_id in self.radiators:
             old_state = event.data.get("old_state")
             old_unavailable = old_state is None or old_state.state in (
@@ -702,10 +863,12 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if effective <= self.max_power:
             return
         excess = effective - self.max_power
+        shed_check_now = time.monotonic()
         victims = sorted(
             (
                 entity_id for entity_id, radiator in self.radiators.items()
-                if self.radiator_states[entity_id].permission or self._heater_is_on(radiator)
+                if (self.radiator_states[entity_id].permission or self._heater_is_on(radiator))
+                and not self._is_metered_idle(entity_id, shed_check_now)
             ),
             key=self._shed_order,
         )
@@ -728,6 +891,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             state = self.radiator_states[entity_id]
             prev_granted_at = state.granted_at
             power_before_off = self.get_current_power()
+            credited_w = self._releasable_power(entity_id, time.monotonic())
             confirmed_off = False
             try:
                 await self._async_confirm_heater_off(radiator)
@@ -740,7 +904,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             else:
                 confirmed_off = True
-                excess -= radiator.power_w
+                excess -= credited_w
                 state.granted_at = None
                 state.pending_w = 0.0
             finally:
@@ -783,7 +947,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     after_total = self._update_pending_shed_power(shed_now)
                     absorbed_by_existing = max(0.0, before_total - after_total)
                     unabsorbed_drop = max(0.0, drop - absorbed_by_existing)
-                    state.pending_shed_w = max(0.0, float(radiator.power_w) - unabsorbed_drop)
+                    state.pending_shed_w = max(0.0, credited_w - unabsorbed_drop)
                 _LOGGER.debug(
                     "Shed %s complete (remaining_excess=%.0fW, pending_shed_w=%.0fW, streak=%d, cooldown=%ds, hysteresis=%ds)",
                     entity_id,
@@ -805,6 +969,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._update_demand(room_id, now)
 
         for entity_id, radiator in self.radiators.items():
+            self._update_radiator_power_learning(entity_id, now)
             if self.radiator_states[entity_id].permission and not self._demanders(radiator):
                 await self._async_set_permission(entity_id, False, "no linked room requests heat")
 
@@ -890,7 +1055,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             shed_until is not None
             and min_off_until is None
             and available is not None
-            and available >= self.radiators[entity_id].power_w + SHED_EARLY_RELEASE_SURPLUS_W
+            and available >= self.get_effective_power(self.radiators[entity_id]) + SHED_EARLY_RELEASE_SURPLUS_W
         ):
             shed_until = None
         deadlines = [deadline for deadline in (min_off_until, shed_until) if deadline is not None]
@@ -951,7 +1116,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         required,
                         self._start_stability_seconds(radiator),
                     )
-                remaining -= radiator.power_w
+                remaining -= self.get_effective_power(radiator)
             else:
                 if state.power_ready_since is not None:
                     _LOGGER.debug(
@@ -966,10 +1131,11 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         state = self.radiator_states[radiator.heater_entity]
         if state.shed_streak < 2 or state.shed_hysteresis_until is None or now >= state.shed_hysteresis_until:
             return 0.0
-        return float(max(SHED_HYSTERESIS_MIN_W, round(radiator.power_w * SHED_HYSTERESIS_RATIO)))
+        effective = self.get_effective_power(radiator)
+        return float(max(SHED_HYSTERESIS_MIN_W, round(effective * SHED_HYSTERESIS_RATIO)))
 
     def _required_power(self, radiator: Radiator, now: float) -> float:
-        return radiator.power_w + self._shed_hysteresis_margin(radiator, now)
+        return self.get_effective_power(radiator) + self._shed_hysteresis_margin(radiator, now)
 
     def _update_pending_power(self, now: float) -> float:
         current = self.get_current_power()
@@ -1225,14 +1391,15 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             if raw_shed_until is not None and raw_shed_until > now:
                 _LOGGER.debug(
-                    "Early-releasing %s from shed backoff (available=%.0fW >= %dW + %dW surplus)",
+                    "Early-releasing %s from shed backoff (available=%.0fW >= %.0fW + %dW surplus)",
                     entity_id,
                     available,
-                    radiator.power_w,
+                    self.get_effective_power(radiator),
                     SHED_EARLY_RELEASE_SURPLUS_W,
                 )
+            effective_w = self.get_effective_power(radiator)
             margin = self._shed_hysteresis_margin(radiator, now)
-            required = radiator.power_w + margin
+            required = effective_w + margin
             if (
                 available >= required
                 and (transfer is None or entity_id not in (transfer.requested, transfer.previous))
@@ -1253,7 +1420,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "power available",
                         min_on_time=True,
                     )
-                    available -= radiator.power_w
+                    available -= effective_w
                     continue
                 elapsed = 0.0 if ready_since is None else now - ready_since
                 _LOGGER.debug(
@@ -1263,7 +1430,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     dwell,
                 )
                 # Reserve headroom so lower-priority radiators cannot steal it during dwell.
-                available -= radiator.power_w
+                available -= effective_w
                 continue
             if transfer is not None and entity_id in (transfer.requested, transfer.previous):
                 _LOGGER.debug(
@@ -1274,11 +1441,11 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             elif available < required:
                 _LOGGER.debug(
-                    "Skipping %s: insufficient power (available=%.0fW < required=%.0fW, rated=%dW + hysteresis=%.0fW)",
+                    "Skipping %s: insufficient power (available=%.0fW < required=%.0fW, effective=%.0fW + hysteresis=%.0fW)",
                     entity_id,
                     available,
                     required,
-                    radiator.power_w,
+                    effective_w,
                     margin,
                 )
             if not radiator.primary:
@@ -1328,8 +1495,10 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     other_priority < priority or other_deficit - deficit < PREEMPT_DEFICIT_MARGIN
                 ):
                     continue
+            if self._releasable_power(entity_id, now) <= 0:
+                continue
             candidates.append(entity_id)
-        if sum(self.radiators[entity_id].power_w for entity_id in candidates) < shortfall:
+        if sum(self._releasable_power(entity_id, now) for entity_id in candidates) < shortfall:
             return None
         return min(candidates, key=self._shed_order)
 
@@ -1366,7 +1535,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if active:
             self._update_pending_power(now)
             state.granted_at = now
-            state.pending_w = float(self.radiators[entity_id].power_w)
+            state.pending_w = self.get_effective_power(self.radiators[entity_id])
             state.pending_shed_w = 0.0
             state.off_since = None
             state.power_ready_since = None
@@ -1478,13 +1647,14 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         command = self.radiator_states[entity_id]
         reported = self.hass.states.get(entity_id)
         actual = self._heater_is_on(radiator)
-        return {
+        snapshot = {
             "entity_id": entity_id,
             "role": "primary" if radiator.primary else (
                 "shared" if len(radiator.room_ids) > 1 else "support"
             ),
             "room_ids": list(radiator.room_ids),
             "power_w": radiator.power_w,
+            "effective_power_w": round(self.get_effective_power(radiator)),
             "permission": command.permission,
             "reported_state": reported.state if reported else STATE_UNAVAILABLE,
             "hvac_action": reported.attributes.get(ATTR_HVAC_ACTION) if reported else None,
@@ -1495,6 +1665,11 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             ),
         }
+        if radiator.power_sensor:
+            measured = self.get_radiator_power(entity_id)
+            snapshot["power_sensor"] = radiator.power_sensor
+            snapshot["measured_power_w"] = round(measured, 1) if measured is not None else None
+        return snapshot
 
     @callback
     def _async_publish(self) -> None:

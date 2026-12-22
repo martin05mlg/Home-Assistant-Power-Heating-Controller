@@ -44,12 +44,14 @@ from .const import (
     CONF_PRIORITY,
     CONF_RADIATORS,
     CONF_RADIATOR_ORDER,
+    CONF_RADIATOR_POWER_SENSOR,
     CONF_ROOM_ID,
     CONF_ROOM_IDS,
     CONF_ROOM_NAME,
     CONF_ROOMS,
     CONF_TARGET_TEMP,
     CONF_TEMP_SENSOR,
+    CONF_VOLTAGE_SENSOR,
     DEFAULT_COLD_TOLERANCE,
     DEFAULT_FORCE_MAX_TEMP,
     DEFAULT_HOT_TOLERANCE,
@@ -83,31 +85,58 @@ NON_HEATING_MODES = {HVACMode.OFF, HVACMode.COOL, HVACMode.DRY, HVACMode.FAN_ONL
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
 
-def _global_schema(defaults: dict[str, Any]) -> vol.Schema:
-    return vol.Schema(
-        {
-            vol.Required(CONF_POWER_SENSOR, default=defaults.get(CONF_POWER_SENSOR, vol.UNDEFINED)): EntitySelector(
-                EntitySelectorConfig(domain="sensor")
-            ),
-            vol.Required(CONF_MAX_POWER, default=defaults.get(CONF_MAX_POWER, DEFAULT_MAX_POWER)): NumberSelector(
-                NumberSelectorConfig(
-                    min=MIN_MAX_POWER, max=MAX_MAX_POWER, step=100,
-                    unit_of_measurement="W", mode=NumberSelectorMode.BOX,
-                )
-            ),
-            vol.Required(CONF_COLD_TOLERANCE, default=defaults.get(CONF_COLD_TOLERANCE, DEFAULT_COLD_TOLERANCE)): NumberSelector(
-                NumberSelectorConfig(min=0, max=3, step=0.1, unit_of_measurement="°C", mode=NumberSelectorMode.BOX)
-            ),
-            vol.Required(CONF_HOT_TOLERANCE, default=defaults.get(CONF_HOT_TOLERANCE, DEFAULT_HOT_TOLERANCE)): NumberSelector(
-                NumberSelectorConfig(min=0, max=3, step=0.1, unit_of_measurement="°C", mode=NumberSelectorMode.BOX)
-            ),
-        }
+def _optional_entity(user_input: dict[str, Any], key: str) -> str | None:
+    value = user_input.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _optional_entity_field(
+    key: str, current: str | None, *, device_class: str
+) -> dict[vol.Optional, EntitySelector]:
+    marker = (
+        vol.Optional(key, description={"suggested_value": current})
+        if current
+        else vol.Optional(key)
     )
+    return {
+        marker: EntitySelector(
+            EntitySelectorConfig(domain="sensor", device_class=device_class)
+        )
+    }
+
+
+def _global_schema(defaults: dict[str, Any]) -> vol.Schema:
+    fields: dict = {
+        vol.Required(CONF_POWER_SENSOR, default=defaults.get(CONF_POWER_SENSOR, vol.UNDEFINED)): EntitySelector(
+            EntitySelectorConfig(domain="sensor")
+        ),
+        vol.Required(CONF_MAX_POWER, default=defaults.get(CONF_MAX_POWER, DEFAULT_MAX_POWER)): NumberSelector(
+            NumberSelectorConfig(
+                min=MIN_MAX_POWER, max=MAX_MAX_POWER, step=100,
+                unit_of_measurement="W", mode=NumberSelectorMode.BOX,
+            )
+        ),
+        vol.Required(CONF_COLD_TOLERANCE, default=defaults.get(CONF_COLD_TOLERANCE, DEFAULT_COLD_TOLERANCE)): NumberSelector(
+            NumberSelectorConfig(min=0, max=3, step=0.1, unit_of_measurement="°C", mode=NumberSelectorMode.BOX)
+        ),
+        vol.Required(CONF_HOT_TOLERANCE, default=defaults.get(CONF_HOT_TOLERANCE, DEFAULT_HOT_TOLERANCE)): NumberSelector(
+            NumberSelectorConfig(min=0, max=3, step=0.1, unit_of_measurement="°C", mode=NumberSelectorMode.BOX)
+        ),
+    }
+    fields.update(
+        _optional_entity_field(
+            CONF_VOLTAGE_SENSOR,
+            defaults.get(CONF_VOLTAGE_SENSOR),
+            device_class="voltage",
+        )
+    )
+    return vol.Schema(fields)
 
 
 def _global_from_input(user_input: dict[str, Any]) -> dict[str, Any]:
     return {
         CONF_POWER_SENSOR: user_input[CONF_POWER_SENSOR],
+        CONF_VOLTAGE_SENSOR: _optional_entity(user_input, CONF_VOLTAGE_SENSOR),
         CONF_MAX_POWER: float(user_input[CONF_MAX_POWER]),
         CONF_COLD_TOLERANCE: float(user_input[CONF_COLD_TOLERANCE]),
         CONF_HOT_TOLERANCE: float(user_input[CONF_HOT_TOLERANCE]),
@@ -134,7 +163,7 @@ def _room_name_schema(default_name: str | None = None) -> vol.Schema:
 
 
 def _room_entities_fields(heater_type: str, room: dict[str, Any]) -> dict:
-    return {
+    fields: dict = {
         vol.Required(CONF_HEATER_ENTITY, default=room.get(CONF_HEATER_ENTITY, vol.UNDEFINED)): EntitySelector(
             EntitySelectorConfig(domain=_heater_domain(heater_type))
         ),
@@ -142,6 +171,14 @@ def _room_entities_fields(heater_type: str, room: dict[str, Any]) -> dict:
             EntitySelectorConfig(domain="sensor", device_class="temperature")
         ),
     }
+    fields.update(
+        _optional_entity_field(
+            CONF_RADIATOR_POWER_SENSOR,
+            room.get(CONF_RADIATOR_POWER_SENSOR),
+            device_class="power",
+        )
+    )
+    return fields
 
 
 def _heating_modes(hass: HomeAssistant, entity_id: str) -> list[str] | None:
@@ -267,9 +304,13 @@ class _AddRoomStepsMixin:
                 errors[CONF_HEATER_ENTITY] = "no_heating_modes"
             if self.hass.states.get(user_input[CONF_TEMP_SENSOR]) is None:  # type: ignore[attr-defined]
                 errors[CONF_TEMP_SENSOR] = "entity_not_found"
+            power_sensor = _optional_entity(user_input, CONF_RADIATOR_POWER_SENSOR)
+            if power_sensor and self.hass.states.get(power_sensor) is None:  # type: ignore[attr-defined]
+                errors[CONF_RADIATOR_POWER_SENSOR] = "entity_not_found"
             if not errors:
                 self._new_room[CONF_HEATER_ENTITY] = user_input[CONF_HEATER_ENTITY]
                 self._new_room[CONF_TEMP_SENSOR] = user_input[CONF_TEMP_SENSOR]
+                self._new_room[CONF_RADIATOR_POWER_SENSOR] = power_sensor
                 return await self.async_step_room_settings()
 
         heater_type = self._new_room[CONF_HEATER_TYPE]
@@ -328,7 +369,10 @@ class PowerHeatingControllerConfigFlow(_AddRoomStepsMixin, ConfigFlow, domain=DO
         if user_input is not None:
             if self.hass.states.get(user_input[CONF_POWER_SENSOR]) is None:
                 errors[CONF_POWER_SENSOR] = "entity_not_found"
-            else:
+            voltage_sensor = _optional_entity(user_input, CONF_VOLTAGE_SENSOR)
+            if voltage_sensor and self.hass.states.get(voltage_sensor) is None:
+                errors[CONF_VOLTAGE_SENSOR] = "entity_not_found"
+            if not errors:
                 self._global_config = _global_from_input(user_input)
                 return await self.async_step_room_heater_type()
 
@@ -446,7 +490,10 @@ class PowerHeatingOptionsFlow(_AddRoomStepsMixin, OptionsFlow):
         if user_input is not None:
             if self.hass.states.get(user_input[CONF_POWER_SENSOR]) is None:
                 errors[CONF_POWER_SENSOR] = "entity_not_found"
-            else:
+            voltage_sensor = _optional_entity(user_input, CONF_VOLTAGE_SENSOR)
+            if voltage_sensor and self.hass.states.get(voltage_sensor) is None:
+                errors[CONF_VOLTAGE_SENSOR] = "entity_not_found"
+            if not errors:
                 self._options.update(_global_from_input(user_input))
                 return self.async_create_entry(title="", data=self._options)
 
@@ -494,6 +541,9 @@ class PowerHeatingOptionsFlow(_AddRoomStepsMixin, OptionsFlow):
                 errors[CONF_HVAC_MODE_HEAT] = "invalid_heating_mode"
             if self.hass.states.get(user_input[CONF_TEMP_SENSOR]) is None:
                 errors[CONF_TEMP_SENSOR] = "entity_not_found"
+            power_sensor = _optional_entity(user_input, CONF_RADIATOR_POWER_SENSOR)
+            if power_sensor and self.hass.states.get(power_sensor) is None:
+                errors[CONF_RADIATOR_POWER_SENSOR] = "entity_not_found"
 
             if not errors:
                 # Keep the room ID so its entity IDs and history are preserved.
@@ -502,6 +552,7 @@ class PowerHeatingOptionsFlow(_AddRoomStepsMixin, OptionsFlow):
                     CONF_ROOM_NAME: name,
                     CONF_HEATER_ENTITY: heater,
                     CONF_TEMP_SENSOR: user_input[CONF_TEMP_SENSOR],
+                    CONF_RADIATOR_POWER_SENSOR: power_sensor,
                     CONF_ENABLED: bool(user_input[CONF_ENABLED]),
                 }
                 settings = dict(user_input)
@@ -706,6 +757,10 @@ class PowerHeatingOptionsFlow(_AddRoomStepsMixin, OptionsFlow):
                 if not modes and (modes is not None or entity_id != self._selected_radiator):
                     errors[CONF_HEATER_ENTITY] = "no_heating_modes"
 
+            power_sensor = _optional_entity(user_input, CONF_RADIATOR_POWER_SENSOR)
+            if power_sensor and self.hass.states.get(power_sensor) is None:
+                errors[CONF_RADIATOR_POWER_SENSOR] = "entity_not_found"
+
             if not errors:
                 self._edited_radiator = {
                     **saved,
@@ -713,6 +768,7 @@ class PowerHeatingOptionsFlow(_AddRoomStepsMixin, OptionsFlow):
                     CONF_HEATER_TYPE: heater_type,
                     CONF_ROOM_IDS: list(dict.fromkeys(links)),
                     CONF_POWER_W: int(user_input[CONF_POWER_W]),
+                    CONF_RADIATOR_POWER_SENSOR: power_sensor,
                     CONF_RADIATOR_ORDER: int(user_input[CONF_RADIATOR_ORDER]),
                 }
                 if heater_type == HEATER_TYPE_CLIMATE:
@@ -732,6 +788,11 @@ class PowerHeatingOptionsFlow(_AddRoomStepsMixin, OptionsFlow):
             vol.Required(CONF_POWER_W, default=defaults.get(CONF_POWER_W, DEFAULT_POWER_W)): NumberSelector(
                 NumberSelectorConfig(min=MIN_ROOM_POWER, max=MAX_ROOM_POWER, step=1,
                                      unit_of_measurement="W", mode=NumberSelectorMode.BOX)
+            ),
+            **_optional_entity_field(
+                CONF_RADIATOR_POWER_SENSOR,
+                defaults.get(CONF_RADIATOR_POWER_SENSOR),
+                device_class="power",
             ),
             vol.Required(CONF_RADIATOR_ORDER, default=defaults.get(CONF_RADIATOR_ORDER, 10)): NumberSelector(
                 NumberSelectorConfig(min=1, max=100, step=1, mode=NumberSelectorMode.BOX)
