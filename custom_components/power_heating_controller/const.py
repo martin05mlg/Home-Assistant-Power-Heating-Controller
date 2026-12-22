@@ -3,7 +3,7 @@
 from homeassistant.const import Platform
 
 DOMAIN = "power_heating_controller"
-VERSION = "2.2.6"
+VERSION = "2.2.7"
 MANUFACTURER = "HAPHC"
 
 # ── Config entry keys (global) ─────────────────────────────────────────────
@@ -102,10 +102,10 @@ SENSOR_UNAVAILABLE_TIMEOUT = 120
 # A room must have been heating at least this long before it can be preempted.
 MIN_ON_TIME_SECONDS = 180
 # Minimum time a radiator stays off before restarting (prevents short-cycling).
-MIN_OFF_TIME_SECONDS = 180
+MIN_OFF_TIME_SECONDS = 90
 # Available power must stay continuously sufficient for this long before starting.
-START_STABILITY_PRIMARY_SECONDS = 20
-START_STABILITY_SUPPORT_SECONDS = 30
+START_STABILITY_PRIMARY_SECONDS = 15
+START_STABILITY_SUPPORT_SECONDS = 20
 # Minimum time between corrective commands sent to the same heater.
 RECONCILE_COOLDOWN_SECONDS = 30
 # Time allowed for Home Assistant to confirm a heater has switched off before removal.
@@ -113,15 +113,18 @@ HEATER_SHUTDOWN_TIMEOUT = 5
 # Same-priority preemption requires the waiting room to be this much colder (°C).
 PREEMPT_DEFICIT_MARGIN = 1.0
 # Per-radiator cooldown after being shed (doubles on rapid repeated sheds up to max).
-SHED_COOLDOWN_SECONDS = 180
-SHED_MAX_COOLDOWN_SECONDS = 600
-# Window during which a shed radiator requires extra power headroom to restart.
-SHED_HYSTERESIS_SECONDS = 600
-# Minimum and proportional extra headroom required during post-shed hysteresis.
-SHED_HYSTERESIS_MIN_W = 100
-SHED_HYSTERESIS_RATIO = 0.10
+SHED_COOLDOWN_SECONDS = 90
+SHED_MAX_COOLDOWN_SECONDS = 300
+# Window during which a repeatedly shed radiator requires extra headroom to restart.
+SHED_HYSTERESIS_SECONDS = 300
+# Minimum and proportional extra headroom required during post-shed hysteresis (streak >= 2).
+SHED_HYSTERESIS_MIN_W = 50
+SHED_HYSTERESIS_RATIO = 0.05
 # Continuous heating duration required before a later shed resets backoff streak.
-SHED_HEALTHY_RUN_SECONDS = 360
+SHED_HEALTHY_RUN_SECONDS = 240
+# Extra headroom (W) above rated power that waives extended shed backoff
+# once MIN_OFF_TIME_SECONDS has elapsed (captures freed power promptly).
+SHED_EARLY_RELEASE_SURPLUS_W = 300
 # Fallback reset window for shed backoff when no prior grant timestamp is present.
 SHED_BACKOFF_RESET_SECONDS = 600
 # Overshoot (°C) above target + hot_tolerance that bypasses min-on thermostat hold.

@@ -788,7 +788,7 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
             self.assertEqual(self.hass.states.get(HEATER).state, "on")
             self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
 
-            # First shed: streak=1, cooldown=180s, hysteresis=600s.
+            # First shed: streak=1, cooldown=90s, no extra hysteresis yet.
             with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
                 self._power(4900)
                 await asyncio.sleep(0)
@@ -798,8 +798,8 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
             self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
             self.assertEqual(self.hass.states.get(HEATER).state, "on")
             self.assertEqual(bedroom_state.shed_streak, 1)
-            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 180, places=6)
-            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 600, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 90, places=6)
+            self.assertIsNone(bedroom_state.shed_hysteresis_until)
 
             # After global 20s cooldown expires, BEDROOM stays in per-radiator cooldown,
             # while non-shed Kitchen can still start immediately.
@@ -812,28 +812,23 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
             self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "cooldown")
             self.assertEqual(self.hass.states.get(kitchen).state, "on")
 
-            # Satisfy Kitchen so the hysteresis check isolates BEDROOM's 1000W + 100W margin.
+            # Satisfy Kitchen so the restart check isolates BEDROOM's 1000W rated power.
             self.hass.states.async_set(kitchen_temp, "23", {"unit_of_measurement": "°C"})
             await coordinator.async_refresh()
             await asyncio.sleep(0.03)
             await self.hass.async_block_till_done()
             self.assertEqual(self.hass.states.get(kitchen).state, "off")
 
-            # Expire per-radiator cooldown (and min-off) but keep hysteresis active: 1050 W < 1100 W required.
-            bedroom_state.shed_cooldown_until -= 181
-            bedroom_state.off_since -= 181
-            self._power(3450)
-            await coordinator.async_refresh()
-            self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
-            self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "insufficient_power")
-
-            # 1150 W >= 1100 W required: BEDROOM restarts.
-            self._power(3350)
+            # After streak-1 cooldown expires, 1020 W >= 1000 W restarts immediately (no extra hysteresis).
+            bedroom_state.shed_cooldown_until -= 91
+            bedroom_state.off_since -= 91
+            self._power(3480)
             await coordinator.async_refresh()
             await self.hass.async_block_till_done()
             self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
 
-            # Rapid second shed before SHED_HEALTHY_RUN_SECONDS doubles cooldown to 360s.
+            # Rapid second shed before SHED_HEALTHY_RUN_SECONDS escalates to streak=2:
+            # cooldown=180s, hysteresis=300s (50 W margin -> 1050 W required).
             with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
                 self._power(4900)
                 await asyncio.sleep(0)
@@ -841,8 +836,23 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
             await self.hass.async_block_till_done()
             self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
             self.assertEqual(bedroom_state.shed_streak, 2)
-            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 360, places=6)
-            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 600, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 180, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 300, places=6)
+
+            # Expire streak-2 cooldown while hysteresis stays active: 1030 W < 1050 W required.
+            bedroom_state.shed_cooldown_until -= 181
+            bedroom_state.off_since -= 181
+            coordinator._last_shed_at -= 25
+            self._power(3470)
+            await coordinator.async_refresh()
+            self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
+            self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "insufficient_power")
+
+            # 1060 W >= 1050 W required: BEDROOM restarts.
+            self._power(3440)
+            await coordinator.async_refresh()
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
 
     async def test_pending_shed_power_prevents_over_shedding_while_meter_lags(self):
         self._power(2000)
@@ -967,8 +977,8 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertIsNotNone(coordinator.radiator_states[BEDROOM].power_ready_since)
         self.assertIsNone(coordinator.radiator_states[HALL].power_ready_since)
 
-        # 15s < 20s primary stability: still waiting.
-        coordinator.radiator_states[BEDROOM].power_ready_since -= 15
+        # 10s < 15s primary stability: still waiting.
+        coordinator.radiator_states[BEDROOM].power_ready_since -= 10
         await coordinator.async_refresh()
         self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
 
@@ -977,11 +987,11 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         await coordinator.async_refresh()
         self.assertIsNone(coordinator.radiator_states[BEDROOM].power_ready_since)
 
-        # Restoring headroom starts a fresh 20s dwell.
+        # Restoring headroom starts a fresh 15s dwell.
         self._power(2800)
         await coordinator.async_refresh()
         self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
-        coordinator.radiator_states[BEDROOM].power_ready_since -= 21
+        coordinator.radiator_states[BEDROOM].power_ready_since -= 16
         await coordinator.async_refresh()
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
@@ -993,19 +1003,19 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
 
-        # Support HALL requires 30s continuous headroom (still off at 21s, starts at 31s).
+        # Support HALL requires 20s continuous headroom (still off at 16s, starts at 21s).
         self._power(3400)
         await coordinator.async_refresh()
         self.assertEqual(self.hass.states.get(HALL).state, "off")
-        coordinator.radiator_states[HALL].power_ready_since -= 21
+        coordinator.radiator_states[HALL].power_ready_since -= 16
         await coordinator.async_refresh()
         self.assertEqual(self.hass.states.get(HALL).state, "off")
-        coordinator.radiator_states[HALL].power_ready_since -= 10
+        coordinator.radiator_states[HALL].power_ready_since -= 5
         await coordinator.async_refresh()
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get(HALL).state, "on")
 
-        # Completed PowerTransfer bypasses the 20s stability dwell for the requested primary.
+        # Completed PowerTransfer bypasses the 15s stability dwell for the requested primary.
         coordinator.radiator_states[HALL].granted_at -= 181
         coordinator.radiator_states[BEDROOM].off_since = None
         self._power(3600)
@@ -1114,19 +1124,19 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
             self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
 
             bedroom_state = coordinator.radiator_states[BEDROOM]
-            # Shed #1 -> streak=1, cooldown=180s, hysteresis=600s.
+            # Shed #1 -> streak=1, cooldown=90s, no extra hysteresis.
             with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
                 self._power(4900)
                 await asyncio.sleep(0)
                 await asyncio.wait_for(coordinator._overpower_task, timeout=1)
             await self.hass.async_block_till_done()
             self.assertEqual(bedroom_state.shed_streak, 1)
-            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 180, places=6)
-            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 600, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 90, places=6)
+            self.assertIsNone(bedroom_state.shed_hysteresis_until)
 
-            # Restart after cooldown and run 150s (< SHED_HEALTHY_RUN_SECONDS = 360s): streak escalates.
-            bedroom_state.shed_cooldown_until -= 181
-            bedroom_state.off_since -= 181
+            # Restart after cooldown and run 150s (< SHED_HEALTHY_RUN_SECONDS = 240s): streak escalates.
+            bedroom_state.shed_cooldown_until -= 91
+            bedroom_state.off_since -= 91
             coordinator._last_shed_at -= 25
             self._power(3000)
             await coordinator.async_refresh()
@@ -1139,41 +1149,50 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
                 await asyncio.wait_for(coordinator._overpower_task, timeout=1)
             await self.hass.async_block_till_done()
             self.assertEqual(bedroom_state.shed_streak, 2)
-            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 360, places=6)
-            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 600, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 180, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 300, places=6)
 
-            # Shed #3 escalates to cap (600s cooldown, 780s hysteresis).
-            bedroom_state.shed_cooldown_until -= 361
-            bedroom_state.off_since -= 361
+            # Surplus early-release: after MIN_OFF_TIME_SECONDS (90s) elapses while streak-2
+            # backoff still has ~90s remaining, tight headroom (1100 < 1300) keeps cooldown,
+            # while clear surplus (1350 >= 1300) releases BEDROOM early.
+            bedroom_state.shed_cooldown_until -= 91
+            bedroom_state.off_since -= 91
             coordinator._last_shed_at -= 25
-            self._power(3000)
+            self._power(3400)
+            await coordinator.async_refresh()
+            self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
+            self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "cooldown")
+            self._power(3150)
             await coordinator.async_refresh()
             await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
+
+            # Shed #3 escalates to cap (300s cooldown, 360s hysteresis).
             with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
                 self._power(4900)
                 await asyncio.sleep(0)
                 await asyncio.wait_for(coordinator._overpower_task, timeout=1)
             await self.hass.async_block_till_done()
             self.assertEqual(bedroom_state.shed_streak, 3)
-            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 600, places=6)
-            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 780, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 300, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 360, places=6)
 
-            # Healthy run (>= 360s) resets backoff streak back to 1 (180s cooldown).
-            bedroom_state.shed_cooldown_until -= 601
-            bedroom_state.off_since -= 601
+            # Healthy run (>= 240s) resets backoff streak back to 1 (90s cooldown, no hysteresis).
+            bedroom_state.shed_cooldown_until -= 301
+            bedroom_state.off_since -= 301
             coordinator._last_shed_at -= 25
             self._power(3000)
             await coordinator.async_refresh()
             await self.hass.async_block_till_done()
-            bedroom_state.granted_at -= 365
+            bedroom_state.granted_at -= 245
             with patch.object(coord_mod, "OVERPOWER_GRACE_SECONDS", 0.03):
                 self._power(4900)
                 await asyncio.sleep(0)
                 await asyncio.wait_for(coordinator._overpower_task, timeout=1)
             await self.hass.async_block_till_done()
             self.assertEqual(bedroom_state.shed_streak, 1)
-            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 180, places=6)
-            self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 600, places=6)
+            self.assertAlmostEqual(bedroom_state.shed_cooldown_until - bedroom_state.shed_at, 90, places=6)
+            self.assertIsNone(bedroom_state.shed_hysteresis_until)
 
 
 if __name__ == "__main__":

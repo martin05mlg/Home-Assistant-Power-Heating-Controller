@@ -99,6 +99,7 @@ from .const import (
     SENSOR_UNAVAILABLE_TIMEOUT,
     SHED_BACKOFF_RESET_SECONDS,
     SHED_COOLDOWN_SECONDS,
+    SHED_EARLY_RELEASE_SURPLUS_W,
     SHED_HEALTHY_RUN_SECONDS,
     SHED_HYSTERESIS_MIN_W,
     SHED_HYSTERESIS_RATIO,
@@ -346,7 +347,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ready_radiators = [
             radiator
             for radiator in available_radiators
-            if not self._in_radiator_cooldown(radiator.heater_entity, now)
+            if not self._in_radiator_cooldown(radiator.heater_entity, now, available)
         ]
         if not ready_radiators:
             return WAIT_COOLDOWN
@@ -631,7 +632,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         for radiator in self._waiting_radiators():
             entity_id = radiator.heater_entity
-            if self._in_radiator_cooldown(entity_id, now):
+            if self._in_radiator_cooldown(entity_id, now, available):
                 continue
             if available < self._required_power(radiator, now):
                 continue
@@ -756,10 +757,16 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     SHED_COOLDOWN_SECONDS * (2 ** (state.shed_streak - 1)),
                     SHED_MAX_COOLDOWN_SECONDS,
                 )
-                hysteresis_duration = max(SHED_HYSTERESIS_SECONDS, cooldown + SHED_COOLDOWN_SECONDS)
+                hysteresis_duration = (
+                    max(SHED_HYSTERESIS_SECONDS, cooldown + 60)
+                    if state.shed_streak >= 2
+                    else 0
+                )
                 state.shed_at = shed_now
                 state.shed_cooldown_until = shed_now + cooldown
-                state.shed_hysteresis_until = shed_now + hysteresis_duration
+                state.shed_hysteresis_until = (
+                    shed_now + hysteresis_duration if hysteresis_duration > 0 else None
+                )
                 state.off_since = shed_now
                 state.power_ready_since = None
                 state.permission = False
@@ -865,19 +872,34 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _in_power_ok_grace(self, now: float) -> bool:
         return self._last_shed_at is not None and now - self._last_shed_at < POWER_OK_GRACE_SECONDS
 
-    def _radiator_cooldown_until(self, entity_id: str, now: float) -> float | None:
+    def _radiator_cooldown_until(
+        self, entity_id: str, now: float, available: float | None = None
+    ) -> float | None:
         state = self.radiator_states[entity_id]
-        deadlines: list[float] = []
-        if state.shed_cooldown_until is not None and state.shed_cooldown_until > now:
-            deadlines.append(state.shed_cooldown_until)
-        if state.off_since is not None:
-            min_off_until = state.off_since + MIN_OFF_TIME_SECONDS
-            if min_off_until > now:
-                deadlines.append(min_off_until)
+        min_off_until = (
+            state.off_since + MIN_OFF_TIME_SECONDS
+            if state.off_since is not None and state.off_since + MIN_OFF_TIME_SECONDS > now
+            else None
+        )
+        shed_until = (
+            state.shed_cooldown_until
+            if state.shed_cooldown_until is not None and state.shed_cooldown_until > now
+            else None
+        )
+        if (
+            shed_until is not None
+            and min_off_until is None
+            and available is not None
+            and available >= self.radiators[entity_id].power_w + SHED_EARLY_RELEASE_SURPLUS_W
+        ):
+            shed_until = None
+        deadlines = [deadline for deadline in (min_off_until, shed_until) if deadline is not None]
         return max(deadlines) if deadlines else None
 
-    def _in_radiator_cooldown(self, entity_id: str, now: float) -> bool:
-        return self._radiator_cooldown_until(entity_id, now) is not None
+    def _in_radiator_cooldown(
+        self, entity_id: str, now: float, available: float | None = None
+    ) -> bool:
+        return self._radiator_cooldown_until(entity_id, now, available) is not None
 
     def _in_radiator_shed_cooldown(self, entity_id: str, now: float) -> bool:
         until = self.radiator_states[entity_id].shed_cooldown_until
@@ -912,7 +934,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not radiator.primary and transfer is not None:
                 state.power_ready_since = None
                 continue
-            if self._in_radiator_cooldown(entity_id, now):
+            if self._in_radiator_cooldown(entity_id, now, remaining):
                 state.power_ready_since = None
                 continue
             if transfer is not None and entity_id in (transfer.requested, transfer.previous):
@@ -941,8 +963,8 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 state.power_ready_since = None
 
     def _shed_hysteresis_margin(self, radiator: Radiator, now: float) -> float:
-        until = self.radiator_states[radiator.heater_entity].shed_hysteresis_until
-        if until is None or now >= until:
+        state = self.radiator_states[radiator.heater_entity]
+        if state.shed_streak < 2 or state.shed_hysteresis_until is None or now >= state.shed_hysteresis_until:
             return 0.0
         return float(max(SHED_HYSTERESIS_MIN_W, round(radiator.power_w * SHED_HYSTERESIS_RATIO)))
 
@@ -1192,7 +1214,8 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 break
             if self._heater_is_on(radiator) is None:
                 continue
-            cooldown_until = self._radiator_cooldown_until(entity_id, now)
+            raw_shed_until = self.radiator_states[entity_id].shed_cooldown_until
+            cooldown_until = self._radiator_cooldown_until(entity_id, now, available)
             if cooldown_until is not None:
                 _LOGGER.debug(
                     "Skipping %s: cooldown active (%.0fs remaining)",
@@ -1200,6 +1223,14 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     cooldown_until - now,
                 )
                 continue
+            if raw_shed_until is not None and raw_shed_until > now:
+                _LOGGER.debug(
+                    "Early-releasing %s from shed backoff (available=%.0fW >= %dW + %dW surplus)",
+                    entity_id,
+                    available,
+                    radiator.power_w,
+                    SHED_EARLY_RELEASE_SURPLUS_W,
+                )
             margin = self._shed_hysteresis_margin(radiator, now)
             required = radiator.power_w + margin
             if (
