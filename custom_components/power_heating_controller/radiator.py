@@ -65,6 +65,8 @@ class RadiatorState:
     shed_cooldown_until: float | None = None
     shed_hysteresis_until: float | None = None
     shed_streak: int = 0
+    off_since: float | None = None
+    power_ready_since: float | None = None
 
 
 def collect_radiators(options: Mapping[str, Any]) -> dict[str, Radiator]:

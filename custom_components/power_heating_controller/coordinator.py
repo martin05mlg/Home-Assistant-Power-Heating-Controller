@@ -88,6 +88,7 @@ from .const import (
     HEATER_SHUTDOWN_TIMEOUT,
     HEATER_TYPE_CLIMATE,
     MAX_PRIORITY,
+    MIN_OFF_TIME_SECONDS,
     MIN_ON_TIME_SECONDS,
     OVERPOWER_GRACE_SECONDS,
     PENDING_POWER_SECONDS,
@@ -98,14 +99,18 @@ from .const import (
     SENSOR_UNAVAILABLE_TIMEOUT,
     SHED_BACKOFF_RESET_SECONDS,
     SHED_COOLDOWN_SECONDS,
+    SHED_HEALTHY_RUN_SECONDS,
     SHED_HYSTERESIS_MIN_W,
     SHED_HYSTERESIS_RATIO,
     SHED_HYSTERESIS_SECONDS,
     SHED_MAX_COOLDOWN_SECONDS,
+    START_STABILITY_PRIMARY_SECONDS,
+    START_STABILITY_SUPPORT_SECONDS,
     STATUS_DISABLED,
     STATUS_HEATING,
     STATUS_IDLE,
     STATUS_WAITING,
+    THERMOSTAT_MAX_OVERSHOOT,
     WAIT_ALLOCATION,
     WAIT_COOLDOWN,
     WAIT_NONE,
@@ -206,6 +211,8 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.radiator_states = {entity_id: RadiatorState() for entity_id in self.radiators}
         self._index_radiators()
         self._transfer: PowerTransfer | None = None
+        self._transfer_bypass_entity: str | None = None
+        self._initial_cycle = True
         self._unloading = False
 
         self._lock = asyncio.Lock()
@@ -339,7 +346,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ready_radiators = [
             radiator
             for radiator in available_radiators
-            if not self._in_radiator_shed_cooldown(radiator.heater_entity, now)
+            if not self._in_radiator_cooldown(radiator.heater_entity, now)
         ]
         if not ready_radiators:
             return WAIT_COOLDOWN
@@ -351,13 +358,20 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_set_target_temp(self, room_id: str, temp: float) -> None:
         """Change a room setpoint (persisted)."""
         if cfg := self.room_configs.get(room_id):
-            cfg.target_temp = float(temp)
+            new_temp = float(temp)
+            if new_temp > cfg.target_temp:
+                for entity_id in self.room_radiators.get(room_id, ()):
+                    self.radiator_states[entity_id].off_since = None
+            cfg.target_temp = new_temp
             self._async_persist()
             await self.async_refresh()
 
     async def async_set_room_enabled(self, room_id: str, enabled: bool) -> None:
         """Enable or disable a room (persisted)."""
         if cfg := self.room_configs.get(room_id):
+            if enabled and not cfg.enabled:
+                for entity_id in self.room_radiators.get(room_id, ()):
+                    self.radiator_states[entity_id].off_since = None
             cfg.enabled = enabled
             self._async_persist()
             await self.async_refresh()
@@ -576,6 +590,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._update_pending_power(now)
             self._update_pending_shed_power(now)
             self._async_check_overpower()
+            self._update_start_stability(now)
             if self._transfer is not None or self._async_power_freed_for_waiting_room():
                 self._async_schedule_refresh()
             # Keep the power sensors live without resetting the refresh timer.
@@ -609,17 +624,26 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @callback
     def _async_power_freed_for_waiting_room(self) -> bool:
         now = time.monotonic()
-        waiting = [
-            radiator
-            for radiator in self._waiting_radiators()
-            if not self._in_radiator_shed_cooldown(radiator.heater_entity, now)
-        ]
-        if not waiting or self._in_power_ok_grace(now):
+        if self._in_power_ok_grace(now):
             return False
         available = self.get_available_power()
-        return available is not None and available >= min(
-            self._required_power(radiator, now) for radiator in waiting
-        )
+        if available is None:
+            return False
+        for radiator in self._waiting_radiators():
+            entity_id = radiator.heater_entity
+            if self._in_radiator_cooldown(entity_id, now):
+                continue
+            if available < self._required_power(radiator, now):
+                continue
+            dwell = self._start_stability_seconds(radiator)
+            ready_since = self.radiator_states[entity_id].power_ready_since
+            if (
+                entity_id == self._transfer_bypass_entity
+                or dwell <= 0
+                or (ready_since is not None and now - ready_since >= dwell)
+            ):
+                return True
+        return False
 
     # ── Overpower handling ────────────────────────────────────────────────
 
@@ -723,7 +747,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 was_recent_restart = (
                     state.shed_at is not None
                     and (
-                        (prev_granted_at is not None and shed_now - prev_granted_at < MIN_ON_TIME_SECONDS)
+                        (prev_granted_at is not None and shed_now - prev_granted_at < SHED_HEALTHY_RUN_SECONDS)
                         or (prev_granted_at is None and shed_now - state.shed_at < SHED_BACKOFF_RESET_SECONDS)
                     )
                 )
@@ -736,6 +760,8 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 state.shed_at = shed_now
                 state.shed_cooldown_until = shed_now + cooldown
                 state.shed_hysteresis_until = shed_now + hysteresis_duration
+                state.off_since = shed_now
+                state.power_ready_since = None
                 state.permission = False
                 state.min_on_time = False
                 state.last_command_at = shed_now
@@ -777,7 +803,16 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._async_check_overpower()
         await self._async_grant_permissions(now)
+        self._initial_cycle = False
         await self._async_reconcile(now)
+
+    def _room_in_min_on_time(self, room_id: str, now: float) -> bool:
+        return any(
+            (st := self.radiator_states[entity_id]).permission
+            and st.granted_at is not None
+            and now - st.granted_at < MIN_ON_TIME_SECONDS
+            for entity_id in self.room_radiators.get(room_id, ())
+        )
 
     def _update_demand(self, room_id: str, now: float) -> None:
         """Software thermostat with hysteresis and sensor-failure fail-safe."""
@@ -810,7 +845,16 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if temp <= cfg.target_temp - self.cold_tolerance:
             state.demand = True
         elif temp >= cfg.target_temp + self.hot_tolerance:
-            state.demand = False
+            if (
+                temp >= cfg.target_temp + self.hot_tolerance + THERMOSTAT_MAX_OVERSHOOT
+                or not self._room_in_min_on_time(room_id, now)
+            ):
+                state.demand = False
+            elif old_demand:
+                _LOGGER.debug(
+                    "Room %s holding demand during min on-time (temp=%.2f, target=%.2f)",
+                    room_id, temp, cfg.target_temp,
+                )
 
         if state.demand != old_demand:
             _LOGGER.debug(
@@ -821,9 +865,80 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _in_power_ok_grace(self, now: float) -> bool:
         return self._last_shed_at is not None and now - self._last_shed_at < POWER_OK_GRACE_SECONDS
 
+    def _radiator_cooldown_until(self, entity_id: str, now: float) -> float | None:
+        state = self.radiator_states[entity_id]
+        deadlines: list[float] = []
+        if state.shed_cooldown_until is not None and state.shed_cooldown_until > now:
+            deadlines.append(state.shed_cooldown_until)
+        if state.off_since is not None:
+            min_off_until = state.off_since + MIN_OFF_TIME_SECONDS
+            if min_off_until > now:
+                deadlines.append(min_off_until)
+        return max(deadlines) if deadlines else None
+
+    def _in_radiator_cooldown(self, entity_id: str, now: float) -> bool:
+        return self._radiator_cooldown_until(entity_id, now) is not None
+
     def _in_radiator_shed_cooldown(self, entity_id: str, now: float) -> bool:
         until = self.radiator_states[entity_id].shed_cooldown_until
         return until is not None and now < until
+
+    def _start_stability_seconds(self, radiator: Radiator) -> float:
+        return (
+            START_STABILITY_PRIMARY_SECONDS
+            if radiator.primary
+            else START_STABILITY_SUPPORT_SECONDS
+        )
+
+    def _update_start_stability(self, now: float) -> None:
+        current = self.get_current_power()
+        if current is None or current > self.max_power or self._shedding or self._in_power_ok_grace(now):
+            for state in self.radiator_states.values():
+                state.power_ready_since = None
+            return
+
+        waiting = self._waiting_radiators()
+        waiting.sort(key=lambda radiator: (not radiator.primary, self._priority(radiator), radiator.order))
+        waiting_ids = {radiator.heater_entity for radiator in waiting}
+        for entity_id, state in self.radiator_states.items():
+            if entity_id not in waiting_ids:
+                state.power_ready_since = None
+
+        remaining = self.max_power - current - self._pending_power(now)
+        transfer = self._transfer
+        for radiator in waiting:
+            entity_id = radiator.heater_entity
+            state = self.radiator_states[entity_id]
+            if not radiator.primary and transfer is not None:
+                state.power_ready_since = None
+                continue
+            if self._in_radiator_cooldown(entity_id, now):
+                state.power_ready_since = None
+                continue
+            if transfer is not None and entity_id in (transfer.requested, transfer.previous):
+                state.power_ready_since = None
+                continue
+            required = self._required_power(radiator, now)
+            if remaining >= required:
+                if state.power_ready_since is None:
+                    state.power_ready_since = now
+                    _LOGGER.debug(
+                        "Headroom ready for %s (available=%.0fW >= required=%.0fW; waiting %ds stability)",
+                        entity_id,
+                        remaining,
+                        required,
+                        self._start_stability_seconds(radiator),
+                    )
+                remaining -= radiator.power_w
+            else:
+                if state.power_ready_since is not None:
+                    _LOGGER.debug(
+                        "Resetting stability timer for %s (available=%.0fW < required=%.0fW)",
+                        entity_id,
+                        remaining,
+                        required,
+                    )
+                state.power_ready_since = None
 
     def _shed_hysteresis_margin(self, radiator: Radiator, now: float) -> float:
         until = self.radiator_states[radiator.heater_entity].shed_hysteresis_until
@@ -996,18 +1111,29 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _update_transfer(self, waiting: set[str]) -> None:
         transfer = self._transfer
         if transfer is None:
+            if self._transfer_bypass_entity is not None and self._transfer_bypass_entity not in waiting:
+                self._transfer_bypass_entity = None
             return
         previous = self.hass.states.get(transfer.previous)
         power = self.hass.states.get(self.power_sensor)
-        if (
-            transfer.requested not in waiting
-            or transfer.previous not in self.radiators
-            or (
-                previous is not None and previous.state == STATE_OFF
-                and power is not None and power.last_reported >= previous.last_changed
-                and (transfer.last_power_report is None or power.last_reported > transfer.last_power_report)
+        completed_handover = (
+            transfer.requested in waiting
+            and transfer.previous in self.radiators
+            and previous is not None and previous.state == STATE_OFF
+            and power is not None and power.last_reported >= previous.last_changed
+            and (transfer.last_power_report is None or power.last_reported > transfer.last_power_report)
+        )
+        if completed_handover:
+            self._transfer_bypass_entity = transfer.requested
+            _LOGGER.debug(
+                "Completed power transfer %s -> %s (bypassing start stability)",
+                transfer.previous,
+                transfer.requested,
             )
-        ):
+            self._transfer = None
+        elif transfer.requested not in waiting or transfer.previous not in self.radiators:
+            if self._transfer_bypass_entity == transfer.requested:
+                self._transfer_bypass_entity = None
             _LOGGER.debug(
                 "Clearing power transfer %s -> %s",
                 transfer.previous,
@@ -1025,6 +1151,8 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._power_unavailable_logged = False
 
         if current > self.max_power or self._shedding or self._in_power_ok_grace(now):
+            for state in self.radiator_states.values():
+                state.power_ready_since = None
             _LOGGER.debug(
                 "Grant cycle paused (current=%.0fW, max=%.0fW, shedding=%s, global_cooldown=%s)",
                 current,
@@ -1036,6 +1164,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         waiting = self._waiting_radiators()
         self._update_transfer({radiator.heater_entity for radiator in waiting})
+        self._update_start_stability(now)
         pending = self._pending_power(now)
         available = self.max_power - current - pending
         waiting.sort(key=lambda radiator: (not radiator.primary, self._priority(radiator), radiator.order))
@@ -1063,12 +1192,12 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 break
             if self._heater_is_on(radiator) is None:
                 continue
-            if self._in_radiator_shed_cooldown(entity_id, now):
-                remaining_cd = self.radiator_states[entity_id].shed_cooldown_until - now
+            cooldown_until = self._radiator_cooldown_until(entity_id, now)
+            if cooldown_until is not None:
                 _LOGGER.debug(
-                    "Skipping %s: shed cooldown active (%.0fs remaining)",
+                    "Skipping %s: cooldown active (%.0fs remaining)",
                     entity_id,
-                    remaining_cd,
+                    cooldown_until - now,
                 )
                 continue
             margin = self._shed_hysteresis_margin(radiator, now)
@@ -1077,12 +1206,32 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 available >= required
                 and (transfer is None or entity_id not in (transfer.requested, transfer.previous))
             ):
-                await self._async_set_permission(
-                    entity_id,
-                    True,
-                    "power available",
-                    min_on_time=not radiator.primary and unmet_primary,
+                dwell = self._start_stability_seconds(radiator)
+                bypass = (
+                    self._initial_cycle
+                    or entity_id == self._transfer_bypass_entity
+                    or dwell <= 0
                 )
+                ready_since = self.radiator_states[entity_id].power_ready_since
+                if bypass or (ready_since is not None and now - ready_since >= dwell):
+                    if entity_id == self._transfer_bypass_entity:
+                        self._transfer_bypass_entity = None
+                    await self._async_set_permission(
+                        entity_id,
+                        True,
+                        "power available",
+                        min_on_time=True,
+                    )
+                    available -= radiator.power_w
+                    continue
+                elapsed = 0.0 if ready_since is None else now - ready_since
+                _LOGGER.debug(
+                    "Deferring %s: waiting for stable headroom (%.0fs/%ds)",
+                    entity_id,
+                    elapsed,
+                    dwell,
+                )
+                # Reserve headroom so lower-priority radiators cannot steal it during dwell.
                 available -= radiator.power_w
                 continue
             if transfer is not None and entity_id in (transfer.requested, transfer.previous):
@@ -1136,8 +1285,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not state.permission or self._heater_is_on(radiator) is not True:
                 continue
             if (
-                (radiator.primary or state.min_on_time)
-                and state.granted_at is not None
+                state.granted_at is not None
                 and now - state.granted_at < MIN_ON_TIME_SECONDS
             ):
                 continue
@@ -1183,14 +1331,19 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, entity_id: str, active: bool, reason: str, *, min_on_time: bool = False
     ) -> None:
         state = self.radiator_states[entity_id]
+        now = time.monotonic()
         if active:
-            now = time.monotonic()
             self._update_pending_power(now)
             state.granted_at = now
             state.pending_w = float(self.radiators[entity_id].power_w)
             state.pending_shed_w = 0.0
+            state.off_since = None
+            state.power_ready_since = None
+        else:
+            state.off_since = now
+            state.power_ready_since = None
         state.permission = active
-        state.min_on_time = active and min_on_time
+        state.min_on_time = active
         _LOGGER.info("Radiator %s: permission %s (%s)", entity_id, "granted" if active else "revoked", reason)
         await self._async_apply_heater(entity_id, active)
 
