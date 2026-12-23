@@ -3,7 +3,7 @@
 from homeassistant.const import Platform
 
 DOMAIN = "power_heating_controller"
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 MANUFACTURER = "HAPHC"
 
 # ── Config entry keys (global) ─────────────────────────────────────────────
@@ -124,9 +124,10 @@ SHED_HYSTERESIS_MIN_W = 50
 SHED_HYSTERESIS_RATIO = 0.05
 # Continuous heating duration required before a later shed resets backoff streak.
 SHED_HEALTHY_RUN_SECONDS = 240
-# Extra headroom (W) above rated power that waives extended shed backoff
-# once MIN_OFF_TIME_SECONDS has elapsed (captures freed power promptly).
-SHED_EARLY_RELEASE_SURPLUS_W = 300
+# Extra headroom (W) above effective power that waives extended shed backoff
+# once MIN_OFF_TIME_SECONDS has elapsed (tighter when real power is learned).
+SHED_EARLY_RELEASE_SURPLUS_W = 200
+SHED_EARLY_RELEASE_LEARNED_SURPLUS_W = 120
 # Fallback reset window for shed backoff when no prior grant timestamp is present.
 SHED_BACKOFF_RESET_SECONDS = 600
 # Overshoot (°C) above target + hot_tolerance that bypasses min-on thermostat hold.

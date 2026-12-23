@@ -117,6 +117,7 @@ from .const import (
     SENSOR_UNAVAILABLE_TIMEOUT,
     SHED_BACKOFF_RESET_SECONDS,
     SHED_COOLDOWN_SECONDS,
+    SHED_EARLY_RELEASE_LEARNED_SURPLUS_W,
     SHED_EARLY_RELEASE_SURPLUS_W,
     SHED_HEALTHY_RUN_SECONDS,
     SHED_HYSTERESIS_MIN_W,
@@ -1037,6 +1038,12 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _in_power_ok_grace(self, now: float) -> bool:
         return self._last_shed_at is not None and now - self._last_shed_at < POWER_OK_GRACE_SECONDS
 
+    def _early_release_surplus_w(self, entity_id: str) -> float:
+        state = self.radiator_states[entity_id]
+        if state.learned_power_w is not None or state.learned_conductance is not None:
+            return SHED_EARLY_RELEASE_LEARNED_SURPLUS_W
+        return SHED_EARLY_RELEASE_SURPLUS_W
+
     def _radiator_cooldown_until(
         self, entity_id: str, now: float, available: float | None = None
     ) -> float | None:
@@ -1055,7 +1062,7 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             shed_until is not None
             and min_off_until is None
             and available is not None
-            and available >= self.get_effective_power(self.radiators[entity_id]) + SHED_EARLY_RELEASE_SURPLUS_W
+            and available >= self.get_effective_power(self.radiators[entity_id]) + self._early_release_surplus_w(entity_id)
         ):
             shed_until = None
         deadlines = [deadline for deadline in (min_off_until, shed_until) if deadline is not None]
@@ -1391,11 +1398,11 @@ class PowerHeatingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             if raw_shed_until is not None and raw_shed_until > now:
                 _LOGGER.debug(
-                    "Early-releasing %s from shed backoff (available=%.0fW >= %.0fW + %dW surplus)",
+                    "Early-releasing %s from shed backoff (available=%.0fW >= %.0fW + %.0fW surplus)",
                     entity_id,
                     available,
                     self.get_effective_power(radiator),
-                    SHED_EARLY_RELEASE_SURPLUS_W,
+                    self._early_release_surplus_w(entity_id),
                 )
             effective_w = self.get_effective_power(radiator)
             margin = self._shed_hysteresis_margin(radiator, now)

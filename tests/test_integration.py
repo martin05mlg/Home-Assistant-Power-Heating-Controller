@@ -1153,16 +1153,16 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
             self.assertAlmostEqual(bedroom_state.shed_hysteresis_until - bedroom_state.shed_at, 300, places=6)
 
             # Surplus early-release: after MIN_OFF_TIME_SECONDS (90s) elapses while streak-2
-            # backoff still has ~90s remaining, tight headroom (1100 < 1300) keeps cooldown,
-            # while clear surplus (1350 >= 1300) releases BEDROOM early.
+            # backoff still has ~90s remaining, unmetered BEDROOM needs +200 W surplus (1200 W):
+            # 1150 W keeps cooldown, 1250 W releases BEDROOM early.
             bedroom_state.shed_cooldown_until -= 91
             bedroom_state.off_since -= 91
             coordinator._last_shed_at -= 25
-            self._power(3400)
+            self._power(3350)
             await coordinator.async_refresh()
             self.assertEqual(self.hass.states.get(BEDROOM).state, "off")
             self.assertEqual(coordinator.data["rooms"]["bedroom"]["waiting_reason"], "cooldown")
-            self._power(3150)
+            self._power(3250)
             await coordinator.async_refresh()
             await self.hass.async_block_till_done()
             self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
@@ -1320,6 +1320,26 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.states.get(BEDROOM).state, "on")
         self.assertEqual(self.hass.states.get(HEATER).state, "off")
         self.assertAlmostEqual(heater_state.pending_shed_w, 750.0, places=1)
+
+        # Learned-power radiator uses the tighter +120 W early-release threshold after MIN_OFF_TIME_SECONDS.
+        heater_state.shed_cooldown_until = time.monotonic() + 120
+        heater_state.off_since = time.monotonic() - 91
+        coordinator._last_shed_at = time.monotonic() - 25
+        with (
+            patch.object(coord_mod, "START_STABILITY_PRIMARY_SECONDS", 0),
+            patch.object(coord_mod, "START_STABILITY_SUPPORT_SECONDS", 0),
+        ):
+            # Learned ~751 W + 100 W = 851 W (< 751 + 120 = 871 W): stays in cooldown.
+            effective = coordinator.get_effective_power(heater_rad)
+            self._power(4500 - (effective + 100))
+            await coordinator.async_refresh()
+            self.assertEqual(self.hass.states.get(HEATER).state, "off")
+            self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "cooldown")
+            # Learned + 130 W (>= learned + 120 W): releases early.
+            self._power(4500 - (effective + 130))
+            await coordinator.async_refresh()
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(HEATER).state, "on")
 
     async def test_voltage_conductance_predicts_power_across_voltage_swings(self):
         voltage_sensor = "sensor.mains_voltage"
