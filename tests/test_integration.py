@@ -1322,6 +1322,8 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
         self.assertAlmostEqual(heater_state.pending_shed_w, 750.0, places=1)
 
         # Learned-power radiator uses the tighter +120 W early-release threshold after MIN_OFF_TIME_SECONDS.
+        # Expire BEDROOM's startup pending reservation so available matches max - current.
+        coordinator.radiator_states[BEDROOM].granted_at -= 31
         heater_state.shed_cooldown_until = time.monotonic() + 120
         heater_state.off_since = time.monotonic() - 91
         coordinator._last_shed_at = time.monotonic() - 25
@@ -1333,6 +1335,7 @@ class TestPowerHeatingController(IsolatedAsyncioTestCase):
             effective = coordinator.get_effective_power(heater_rad)
             self._power(4500 - (effective + 100))
             await coordinator.async_refresh()
+            self.assertAlmostEqual(coordinator.get_available_power(), effective + 100, places=1)
             self.assertEqual(self.hass.states.get(HEATER).state, "off")
             self.assertEqual(coordinator.data["rooms"]["office"]["waiting_reason"], "cooldown")
             # Learned + 130 W (>= learned + 120 W): releases early.
